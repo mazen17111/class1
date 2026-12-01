@@ -1,5 +1,12 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -17,20 +24,63 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 import {
   BrandSettings,
+  ClassroomGame,
   DeckTheme,
+  EditableGameItem,
+  GameShapeType,
   IssuedCertificate,
+  MiniGameEngineType,
   PresentationSlide,
   SavedPresentation,
   SlideTransitionType,
   Student,
   StudyMaterial,
+  TraditionalShapeCell,
   WordItem,
 } from './types';
+import { compressDataUrlForGame, loadLocalClassroomGames } from './utils/gameStorage';
+import { getLocalMaterialFile } from './utils/materialsDb';
+import { getAllLocalPresentations } from './utils/presentationsDb';
 
-// Initialize Firebase App & Enterprise Named Firestore Database (direct access, no login required)
+// Initialize Firebase App & Enterprise Named Firestore Database (direct access; deletions restricted to owner)
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+export const OWNER_ADMIN_EMAIL = 'mazenmahrous31@gmail.com';
+
+export function isOwnerUser(user: User | null | undefined): boolean {
+  return Boolean(
+    user &&
+      user.email &&
+      user.email.toLowerCase() === OWNER_ADMIN_EMAIL &&
+      user.emailVerified === true
+  );
+}
+
+export function subscribeOwnerAuth(onData: (user: User | null) => void): () => void {
+  return onAuthStateChanged(auth, (user) => {
+    onData(isOwnerUser(user) ? user : null);
+  });
+}
+
+export async function signInOwnerWithGoogle(): Promise<User> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const result = await signInWithPopup(auth, provider);
+  if (!isOwnerUser(result.user)) {
+    const wrongEmail = result.user.email || 'حساب غير معروف';
+    await signOut(auth).catch(() => {});
+    throw new Error(
+      `الحذف مسموح فقط لحساب المالك (${OWNER_ADMIN_EMAIL}). تم تسجيل الدخول بحساب (${wrongEmail}).`
+    );
+  }
+  return result.user;
+}
+
+export async function signOutOwner(): Promise<void> {
+  await signOut(auth);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -465,10 +515,13 @@ export function syncLocalDataToFirestore(
       const online = await testConnection();
       if (!online) return false;
 
-      const [stuSnap, certSnap, wordSnap] = await Promise.all([
+      const [stuSnap, certSnap, wordSnap, matSnap, presSnap, gameSnap] = await Promise.all([
         getDocs(collection(db, 'students')),
         getDocs(collection(db, 'certificates')),
         getDocs(collection(db, 'customWords')),
+        getDocs(collection(db, 'studyMaterials')),
+        getDocs(collection(db, 'presentations')),
+        getDocs(collection(db, 'customGames')),
       ]);
 
       const remoteStudentIds = new Set(stuSnap.docs.map((d) => d.id));
@@ -477,8 +530,10 @@ export function syncLocalDataToFirestore(
       );
       const remoteCertIds = new Set(certSnap.docs.map((d) => d.id));
       const remoteWordIds = new Set(wordSnap.docs.map((d) => d.id));
+      const remotePresIds = new Set(presSnap.docs.map((d) => d.id));
+      const remoteGameIds = new Set(gameSnap.docs.map((d) => d.id));
 
-      // Seed students only if Firestore is empty (first-time setup), or if user added custom ones locally before Firestore existed
+      // Seed students only if Firestore is empty (first-time setup)
       if (stuSnap.empty && (!hasLocalStudentsSaved || localStudents.length > 0)) {
         for (const st of localStudents) {
           const id = sanitizeDocId(st.id);
@@ -503,6 +558,58 @@ export function syncLocalDataToFirestore(
         if (!remoteWordIds.has(id)) {
           await saveCustomWordToFirestore({ ...word, id });
         }
+      }
+
+      // Backfill any locally-saved PowerPoint decks missing from Firestore
+      try {
+        const localDecks = await getAllLocalPresentations();
+        for (const deck of localDecks) {
+          const id = sanitizeDocId(deck.id);
+          if (!remotePresIds.has(id) && deck.slides && deck.slides.length > 0) {
+            await savePresentationToFirestore({ ...deck, id }).catch((e) =>
+              console.warn('Backfill presentation skipped:', e)
+            );
+          }
+        }
+      } catch (e) {
+        console.warn('Local presentations sync check skipped:', e);
+      }
+
+      // Backfill any locally-saved custom games missing from Firestore
+      try {
+        const localGames = Object.values(loadLocalClassroomGames());
+        for (const g of localGames) {
+          const id = sanitizeDocId(g.id);
+          if (!remoteGameIds.has(id)) {
+            await saveClassroomGameToFirestore({ ...g, id }).catch((e) =>
+              console.warn('Backfill game skipped:', e)
+            );
+          }
+        }
+      } catch (e) {
+        console.warn('Local custom games sync check skipped:', e);
+      }
+
+      // Backfill binary file chunks to Firestore for any existing local IndexedDB materials not yet chunk-backed
+      try {
+        for (const matDoc of matSnap.docs) {
+          const matId = matDoc.id;
+          const d = matDoc.data();
+          if (d.sourceType === 'url') continue;
+          const hasChunks = await hasStudyMaterialChunksInFirestore(matId);
+          if (!hasChunks) {
+            const localFile = await getLocalMaterialFile(matId);
+            if (localFile && localFile.buffer.byteLength > 0) {
+              await uploadStudyMaterialChunksToFirestore(
+                matId,
+                localFile.buffer,
+                localFile.mimeType || 'application/pdf'
+              ).catch((e) => console.warn('Background material chunk backfill deferred:', e));
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('Material chunks backfill check skipped:', e);
       }
 
       return true;
@@ -632,13 +739,154 @@ export async function updateStudyMaterialProgressInFirestore(
   }
 }
 
+const MATERIAL_CHUNK_CHAR_SIZE = 340000;
+const MAX_MATERIAL_CHUNKS = 500;
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const blockSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += blockSize) {
+    const slice = bytes.subarray(i, i + blockSize);
+    let chunkStr = '';
+    for (let j = 0; j < slice.length; j++) {
+      chunkStr += String.fromCharCode(slice[j]);
+    }
+    binary += chunkStr;
+  }
+  return btoa(binary);
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export async function hasStudyMaterialChunksInFirestore(materialId: string): Promise<boolean> {
+  const id = sanitizeDocId(materialId);
+  try {
+    const snap = await getDocs(collection(db, 'studyMaterials', id, 'chunks'));
+    return !snap.empty;
+  } catch {
+    return false;
+  }
+}
+
+export async function uploadStudyMaterialChunksToFirestore(
+  materialId: string,
+  buffer: ArrayBuffer,
+  mimeType: string,
+  onProgress?: (current: number, total: number) => void
+): Promise<void> {
+  const id = sanitizeDocId(materialId);
+  const path = `studyMaterials/${id}/chunks`;
+  const cleanMime = clampString(mimeType, 120, 'application/pdf') || 'application/pdf';
+
+  const base64 = arrayBufferToBase64(buffer);
+  if (!base64) return;
+
+  const totalChunks = Math.ceil(base64.length / MATERIAL_CHUNK_CHAR_SIZE);
+  if (totalChunks > MAX_MATERIAL_CHUNKS) {
+    throw new Error(
+      'حجم الملف كبير جداً للحفظ السحابي المباشر (الحد الأقصى 120 ميجابايت تقريباً). يمكنك تقسيم الكتاب أو استخدام رابط Google Drive.'
+    );
+  }
+
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      const chunkKey = `c_${i}`;
+      const chunkRef = doc(db, 'studyMaterials', id, 'chunks', chunkKey);
+      const segment = base64.slice(
+        i * MATERIAL_CHUNK_CHAR_SIZE,
+        (i + 1) * MATERIAL_CHUNK_CHAR_SIZE
+      );
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(chunkRef);
+        if (!snap.exists()) {
+          tx.set(chunkRef, {
+            id: chunkKey,
+            materialId: id,
+            chunkIndex: i,
+            totalChunks,
+            mimeType: cleanMime,
+            data: segment,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.update(chunkRef, {
+            totalChunks,
+            mimeType: cleanMime,
+            data: segment,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+      onProgress?.(i + 1, totalChunks);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchStudyMaterialFileFromFirestore(
+  materialId: string
+): Promise<{ buffer: ArrayBuffer; mimeType: string } | null> {
+  const id = sanitizeDocId(materialId);
+  const path = `studyMaterials/${id}/chunks`;
+  try {
+    const snap = await getDocs(collection(db, 'studyMaterials', id, 'chunks'));
+    if (snap.empty) return null;
+
+    const parts: { index: number; total: number; mimeType: string; data: string }[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      if (typeof d.data === 'string' && d.data.length > 0) {
+        parts.push({
+          index: Number(d.chunkIndex ?? 0),
+          total: Number(d.totalChunks ?? 1),
+          mimeType: String(d.mimeType || 'application/pdf'),
+          data: d.data,
+        });
+      }
+    });
+
+    if (parts.length === 0) return null;
+    parts.sort((a, b) => a.index - b.index);
+    const expectedTotal = Math.max(1, parts[0].total);
+    if (parts.length < expectedTotal) {
+      return null;
+    }
+
+    const mimeType = parts[0].mimeType || 'application/pdf';
+    const combinedBase64 = parts
+      .slice(0, expectedTotal)
+      .map((p) => p.data)
+      .join('');
+    const buffer = base64ToArrayBuffer(combinedBase64);
+    return { buffer, mimeType };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export async function deleteStudyMaterialFromFirestore(materialId: string): Promise<void> {
   const id = sanitizeDocId(materialId);
   const path = `studyMaterials/${id}`;
   try {
-    const annSnap = await getDocs(collection(db, 'studyMaterials', id, 'annotations'));
+    const [annSnap, chunkSnap] = await Promise.all([
+      getDocs(collection(db, 'studyMaterials', id, 'annotations')),
+      getDocs(collection(db, 'studyMaterials', id, 'chunks')),
+    ]);
     for (const d of annSnap.docs) {
       await deleteDoc(doc(db, 'studyMaterials', id, 'annotations', d.id));
+    }
+    for (const c of chunkSnap.docs) {
+      await deleteDoc(doc(db, 'studyMaterials', id, 'chunks', c.id));
     }
     await deleteDoc(doc(db, 'studyMaterials', id));
   } catch (error) {
@@ -823,6 +1071,9 @@ async function sanitizeSlideForFirestore(slide: PresentationSlide): Promise<Reco
   if (JSON.stringify(out).length > 780000) {
     out = await buildPayload(360, true);
   }
+  if (JSON.stringify(out).length > 780000) {
+    out = await buildPayload(240, true);
+  }
   return out;
 }
 
@@ -873,7 +1124,8 @@ export function subscribePresentations(
 }
 
 export async function fetchPresentationSlidesFromFirestore(
-  presentationId: string
+  presentationId: string,
+  maxSlides?: number
 ): Promise<PresentationSlide[]> {
   const id = sanitizeDocId(presentationId);
   const path = `presentations/${id}/slides`;
@@ -882,9 +1134,10 @@ export async function fetchPresentationSlidesFromFirestore(
     const rows: { index: number; slide: PresentationSlide }[] = [];
     snap.forEach((docSnap) => {
       const d = docSnap.data();
-      if (d.slideData) {
+      const idx = Number(d.slideIndex ?? 0);
+      if (d.slideData && idx >= 0 && (maxSlides === undefined || idx < maxSlides)) {
         rows.push({
-          index: Number(d.slideIndex ?? 0),
+          index: idx,
           slide: d.slideData as PresentationSlide,
         });
       }
@@ -908,7 +1161,7 @@ export async function savePresentationToFirestore(
     const letterId = clampString(presentation.letterId, 40, 'alif');
     const letterChar = clampString(presentation.letterChar, 10, 'أ');
     const letterName = clampString(presentation.letterName, 40, 'الألف');
-    const slideCount = Math.max(1, Math.min(100, presentation.slides.length));
+    const slideCount = Math.max(1, Math.min(250, presentation.slides.length));
     const transitionEnabled = Boolean(presentation.transitionEnabled);
     const validTypes: SlideTransitionType[] = [
       'none',
@@ -985,7 +1238,7 @@ export async function savePresentationToFirestore(
     const existingSlidesSnap = await getDocs(collection(db, 'presentations', id, 'slides'));
     const keepKeys = new Set<string>();
 
-    for (let i = 0; i < Math.min(100, presentation.slides.length); i++) {
+    for (let i = 0; i < Math.min(250, presentation.slides.length); i++) {
       const slideKey = `s_${i}`;
       keepKeys.add(slideKey);
       const slideRef = doc(db, 'presentations', id, 'slides', slideKey);
@@ -1010,10 +1263,12 @@ export async function savePresentationToFirestore(
       });
     }
 
-    // Remove stale trailing slides if presentation shrunk
-    for (const d of existingSlidesSnap.docs) {
-      if (!keepKeys.has(d.id)) {
-        await deleteDoc(doc(db, 'presentations', id, 'slides', d.id));
+    // Remove stale trailing slides only when owner admin is signed in (deletions protected in rules)
+    if (isOwnerUser(auth.currentUser)) {
+      for (const d of existingSlidesSnap.docs) {
+        if (!keepKeys.has(d.id)) {
+          await deleteDoc(doc(db, 'presentations', id, 'slides', d.id));
+        }
       }
     }
   } catch (error) {
@@ -1069,7 +1324,7 @@ export async function savePresentationAnnotationToFirestore(
   imageData: string
 ): Promise<void> {
   const id = sanitizeDocId(presentationId);
-  const cleanIdx = Math.max(0, Math.min(100, Math.round(slideIndex)));
+  const cleanIdx = Math.max(0, Math.min(250, Math.round(slideIndex)));
   const annKey = `a_${cleanIdx}`;
   const path = `presentations/${id}/annotations/${annKey}`;
   const ref = doc(db, 'presentations', id, 'annotations', annKey);
@@ -1090,6 +1345,343 @@ export async function savePresentationAnnotationToFirestore(
       } else {
         tx.update(ref, {
           imageData,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// =========================================================================
+// CUSTOMIZABLE CLASSROOM GAMES & "لعبة تقليدية" (/customGames)
+// =========================================================================
+
+const VALID_GAME_ENGINES: MiniGameEngineType[] = [
+  'traditional_shapes',
+  'mcq',
+  'true_false',
+  'memory_match',
+  'connect_pairs',
+  'spin_wheel',
+  'category_sort',
+  'fill_blank',
+  'word_scramble',
+  'whack_correct',
+  'mystery_boxes',
+  'board_race',
+  'reveal_picture',
+  'sequence_order',
+  'odd_one_out',
+];
+
+const VALID_GAME_SHAPES: GameShapeType[] = [
+  'circle',
+  'square',
+  'triangle',
+  'star',
+  'hexagon',
+  'diamond',
+  'heart',
+  'rounded',
+];
+
+export function subscribeClassroomGames(
+  onData: (games: ClassroomGame[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const path = 'customGames';
+  return onSnapshot(
+    collection(db, path),
+    (snapshot) => {
+      const list: ClassroomGame[] = [];
+      snapshot.forEach((docSnap) => {
+        const d = docSnap.data();
+        const updatedAtMs =
+          d.updatedAt instanceof Timestamp ? d.updatedAt.toMillis() : Date.now();
+        const engine = VALID_GAME_ENGINES.includes(d.engine as MiniGameEngineType)
+          ? (d.engine as MiniGameEngineType)
+          : 'mcq';
+
+        let traditionalConfig: ClassroomGame['traditionalConfig'] | undefined;
+        if (d.traditionalConfig && typeof d.traditionalConfig === 'object') {
+          const tc = d.traditionalConfig as Record<string, unknown>;
+          const rawShape = String(tc.defaultShape || 'circle') as GameShapeType;
+          traditionalConfig = {
+            defaultShape: VALID_GAME_SHAPES.includes(rawShape) ? rawShape : 'circle',
+            shapeCount: Math.max(1, Math.min(30, Number(tc.shapeCount ?? 5))),
+            hasStartedBoard: Boolean(tc.hasStartedBoard),
+            cells: Array.isArray(tc.cells)
+              ? (tc.cells as TraditionalShapeCell[])
+              : [],
+          };
+        }
+
+        list.push({
+          id: String(d.id || docSnap.id),
+          title: String(d.title || 'لعبة تعليمية'),
+          description: String(d.description || ''),
+          engine,
+          accentColor: String(d.accentColor || '#F97316'),
+          iconName: String(d.iconName || 'Gamepad2'),
+          categoryLabel: String(d.categoryLabel || 'ألعاب تفاعلية'),
+          categories: Array.isArray(d.categories)
+            ? (d.categories as unknown[]).map((c) => String(c))
+            : undefined,
+          items: Array.isArray(d.items) ? (d.items as EditableGameItem[]) : [],
+          traditionalConfig,
+          updatedAtMs,
+        });
+      });
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    }
+  );
+}
+
+async function buildSanitizedGamePayload(
+  game: ClassroomGame,
+  tightCompression: boolean
+): Promise<Record<string, unknown>> {
+  const maxDim = tightCompression ? 260 : 440;
+  const maxImgChars = tightCompression ? 26000 : 65000;
+
+  const engine = VALID_GAME_ENGINES.includes(game.engine) ? game.engine : 'mcq';
+
+  const safeItems = await Promise.all(
+    (game.items || []).slice(0, 60).map(async (it, idx) => {
+      const obj: Record<string, unknown> = {
+        id: clampString(it.id, 120, `item_${idx + 1}`),
+        prompt: clampString(it.prompt, 300, 'سؤال'),
+      };
+      if (it.subPrompt !== undefined) obj.subPrompt = clampString(it.subPrompt, 300, '');
+      if (it.image) {
+        obj.image = it.image.startsWith('data:image/')
+          ? await compressDataUrlForGame(it.image, maxDim, maxImgChars)
+          : clampString(it.image, 2000, '');
+      }
+      if (it.secondImage) {
+        obj.secondImage = it.secondImage.startsWith('data:image/')
+          ? await compressDataUrlForGame(it.secondImage, maxDim, maxImgChars)
+          : clampString(it.secondImage, 2000, '');
+      }
+      if (Array.isArray(it.options)) {
+        obj.options = it.options.slice(0, 8).map((o) => clampString(o, 200, 'خيار'));
+      }
+      if (it.correctIndex !== undefined) {
+        obj.correctIndex = Math.max(0, Math.min(10, Math.round(it.correctIndex)));
+      }
+      if (it.color) obj.color = clampString(it.color, 20, '#F97316');
+      if (it.isCorrect !== undefined) obj.isCorrect = Boolean(it.isCorrect);
+      return obj;
+    })
+  );
+
+  let safeTraditional: Record<string, unknown> | undefined;
+  if (game.traditionalConfig) {
+    const tc = game.traditionalConfig;
+    const defaultShape = VALID_GAME_SHAPES.includes(tc.defaultShape)
+      ? tc.defaultShape
+      : 'circle';
+    const safeCells = await Promise.all(
+      (tc.cells || []).slice(0, 30).map(async (cell, idx) => {
+        const cShape = VALID_GAME_SHAPES.includes(cell.shape) ? cell.shape : defaultShape;
+        const cellObj: Record<string, unknown> = {
+          id: clampString(cell.id, 80, `cell_${idx + 1}`),
+          index: Math.max(0, Math.min(30, Math.round(cell.index ?? idx))),
+          label: clampString(cell.label, 80, String(idx + 1)),
+          shape: cShape,
+          color: clampString(cell.color, 20, '#2563EB'),
+          contentMode: ['word', 'image', 'mcq'].includes(cell.contentMode)
+            ? cell.contentMode
+            : 'word',
+          hideContentUntilClick: cell.hideContentUntilClick !== false,
+        };
+        if (cell.word !== undefined) cellObj.word = clampString(cell.word, 200, '');
+        if (cell.image) {
+          cellObj.image = cell.image.startsWith('data:image/')
+            ? await compressDataUrlForGame(cell.image, maxDim, maxImgChars)
+            : clampString(cell.image, 2000, '');
+        }
+        if (cell.question !== undefined) cellObj.question = clampString(cell.question, 300, '');
+        if (Array.isArray(cell.options)) {
+          cellObj.options = cell.options.slice(0, 6).map((o) => clampString(o, 160, 'خيار'));
+        }
+        if (cell.correctIndex !== undefined) {
+          cellObj.correctIndex = Math.max(0, Math.min(5, Math.round(cell.correctIndex)));
+        }
+        return cellObj;
+      })
+    );
+    safeTraditional = {
+      defaultShape,
+      shapeCount: Math.max(1, Math.min(30, Math.round(tc.shapeCount || 5))),
+      hasStartedBoard: Boolean(tc.hasStartedBoard),
+      cells: safeCells,
+    };
+  }
+
+  const out: Record<string, unknown> = {
+    id: sanitizeDocId(game.id),
+    title: clampString(game.title, 120, 'لعبة تعليمية'),
+    description: clampString(game.description, 400, ''),
+    engine,
+    accentColor: clampString(game.accentColor, 20, '#F97316') || '#F97316',
+    iconName: clampString(game.iconName, 40, 'Gamepad2') || 'Gamepad2',
+    categoryLabel: clampString(game.categoryLabel, 60, 'ألعاب تفاعلية') || 'ألعاب تفاعلية',
+    items: safeItems,
+  };
+
+  if (Array.isArray(game.categories) && game.categories.length > 0) {
+    out.categories = game.categories
+      .slice(0, 10)
+      .map((c) => clampString(c, 120, 'تصنيف'));
+  }
+  if (safeTraditional) {
+    out.traditionalConfig = safeTraditional;
+  }
+
+  return out;
+}
+
+export async function saveClassroomGameToFirestore(game: ClassroomGame): Promise<void> {
+  const id = sanitizeDocId(game.id);
+  const path = `customGames/${id}`;
+  const ref = doc(db, 'customGames', id);
+
+  try {
+    let payload = await buildSanitizedGamePayload({ ...game, id }, false);
+    if (JSON.stringify(payload).length > 820000) {
+      payload = await buildSanitizedGamePayload({ ...game, id }, true);
+    }
+
+    await runTransaction(db, async (tx) => {
+      const existingSnap = await tx.get(ref);
+      if (!existingSnap.exists()) {
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const updateDocData: Record<string, unknown> = {
+          title: payload.title,
+          description: payload.description,
+          engine: payload.engine,
+          accentColor: payload.accentColor,
+          iconName: payload.iconName,
+          categoryLabel: payload.categoryLabel,
+          items: payload.items,
+          updatedAt: serverTimestamp(),
+        };
+        if (payload.categories !== undefined) {
+          updateDocData.categories = payload.categories;
+        }
+        if (payload.traditionalConfig !== undefined) {
+          updateDocData.traditionalConfig = payload.traditionalConfig;
+        }
+        tx.update(ref, updateDocData);
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteClassroomGameFromFirestore(gameId: string): Promise<void> {
+  const id = sanitizeDocId(gameId);
+  const path = `customGames/${id}`;
+  try {
+    await deleteDoc(doc(db, 'customGames', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// =========================================================================
+// PERSISTENT SMART WHITEBOARD (/whiteboards/main)
+// =========================================================================
+
+async function compressWhiteboardDataUrl(dataUrl: string): Promise<string> {
+  if (!dataUrl || dataUrl.length <= 475000) return dataUrl;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const tryScale = (scale: number): string => {
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d');
+        if (!ctx) return '';
+        ctx.drawImage(img, 0, 0, w, h);
+        return c.toDataURL('image/png');
+      };
+
+      let out = tryScale(0.75);
+      if (out.length > 475000) {
+        out = tryScale(0.5);
+      }
+      if (out.length > 475000) {
+        out = tryScale(0.35);
+      }
+      resolve(out.length <= 490000 ? out : '');
+    };
+    img.onerror = () => resolve('');
+    img.src = dataUrl;
+  });
+}
+
+export function subscribeWhiteboardDrawing(
+  onData: (imageData: string | null) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const path = 'whiteboards/main';
+  return onSnapshot(
+    doc(db, 'whiteboards', 'main'),
+    (docSnap) => {
+      if (docSnap.exists()) {
+        const d = docSnap.data();
+        onData(typeof d.imageData === 'string' && d.imageData ? d.imageData : null);
+      } else {
+        onData(null);
+      }
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    }
+  );
+}
+
+export async function saveWhiteboardDrawingToFirestore(imageData: string | null): Promise<void> {
+  const path = 'whiteboards/main';
+  const ref = doc(db, 'whiteboards', 'main');
+  const safeData = imageData ? await compressWhiteboardDataUrl(imageData) : '';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        tx.set(ref, {
+          id: 'main',
+          imageData: safeData,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(ref, {
+          imageData: safeData,
           updatedAt: serverTimestamp(),
         });
       }

@@ -175,30 +175,57 @@ export const SmartWhiteboard: React.FC<SmartWhiteboardProps> = ({
     }
   }, [onSaveDrawingDataUrl]);
 
-  const pushSnapshot = useCallback(() => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+  const pushSnapshot = useCallback(
+    (persist = true) => {
+      const canvas = drawCanvasRef.current;
+      if (!canvas || canvas.width === 0 || canvas.height === 0) return;
 
-    const snap = document.createElement('canvas');
-    snap.width = canvas.width;
-    snap.height = canvas.height;
-    const sCtx = snap.getContext('2d');
-    if (!sCtx) return;
-    sCtx.drawImage(canvas, 0, 0);
+      const snap = document.createElement('canvas');
+      snap.width = canvas.width;
+      snap.height = canvas.height;
+      const sCtx = snap.getContext('2d');
+      if (!sCtx) return;
+      sCtx.drawImage(canvas, 0, 0);
 
-    const nextHistory = historyRef.current.slice(0, historyIndexRef.current + 1);
-    nextHistory.push(snap);
-    if (nextHistory.length > 25) {
-      nextHistory.shift();
-    }
-    historyRef.current = nextHistory;
-    historyIndexRef.current = nextHistory.length - 1;
-    syncHistoryFlags();
-    persistBoardCanvas();
-  }, [syncHistoryFlags, persistBoardCanvas]);
+      const nextHistory = historyRef.current.slice(0, historyIndexRef.current + 1);
+      nextHistory.push(snap);
+      if (nextHistory.length > 25) {
+        nextHistory.shift();
+      }
+      historyRef.current = nextHistory;
+      historyIndexRef.current = nextHistory.length - 1;
+      syncHistoryFlags();
+      if (persist) {
+        persistBoardCanvas();
+      }
+    },
+    [syncHistoryFlags, persistBoardCanvas]
+  );
 
   const restoredInitialRef = useRef(false);
+  const hasAppliedRemoteImageRef = useRef(false);
   const initialDrawingRef = useRef(initialDrawingDataUrl);
+  initialDrawingRef.current = initialDrawingDataUrl;
+
+  // Apply late-arriving Firebase drawing snapshot if user hasn't started drawing yet
+  useEffect(() => {
+    if (!initialDrawingDataUrl || hasAppliedRemoteImageRef.current) return;
+    if (isDrawingRef.current || historyRef.current.length > 1) return;
+    const drawCanvas = drawCanvasRef.current;
+    const dCtx = drawCtxRef.current;
+    if (!drawCanvas || !dCtx || drawCanvas.width === 0 || drawCanvas.height === 0) return;
+
+    hasAppliedRemoteImageRef.current = true;
+    const img = new Image();
+    img.onload = () => {
+      dCtx.setTransform(1, 0, 0, 1, 0, 0);
+      dCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+      dCtx.drawImage(img, 0, 0, drawCanvas.width, drawCanvas.height);
+      dCtx.setTransform(dprRef.current, 0, 0, dprRef.current, 0, 0);
+      pushSnapshot(false);
+    };
+    img.src = initialDrawingDataUrl;
+  }, [initialDrawingDataUrl, pushSnapshot]);
 
   // Setup canvases & responsive ResizeObserver (standard composited 2D context — avoids Chromium desynchronized black-canvas glitch)
   useEffect(() => {
@@ -257,20 +284,21 @@ export const SmartWhiteboard: React.FC<SmartWhiteboardProps> = ({
         restoredInitialRef.current = true;
         const initialUrl = initialDrawingRef.current;
         if (initialUrl && dCtx) {
+          hasAppliedRemoteImageRef.current = true;
           const img = new Image();
           img.onload = () => {
             dCtx.setTransform(1, 0, 0, 1, 0, 0);
             dCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
             dCtx.drawImage(img, 0, 0, drawCanvas.width, drawCanvas.height);
             dCtx.setTransform(dprRef.current, 0, 0, dprRef.current, 0, 0);
-            pushSnapshot();
+            pushSnapshot(false);
           };
           img.src = initialUrl;
         } else {
-          pushSnapshot();
+          pushSnapshot(false);
         }
       } else if (historyRef.current.length === 0) {
-        pushSnapshot();
+        pushSnapshot(false);
       }
     };
 

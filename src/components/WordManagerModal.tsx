@@ -14,7 +14,7 @@ interface WordManagerModalProps {
   onClose: () => void;
   words: WordItem[];
   onAddWord: (word: WordItem) => void;
-  onDeleteWord: (id: string) => void;
+  onDeleteWord: (id: string) => Promise<boolean | void> | void;
 }
 
 export const WordManagerModal: React.FC<WordManagerModalProps> = ({

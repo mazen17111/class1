@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { User } from 'firebase/auth';
 import { Navbar } from './components/Navbar';
 import { StudentSelector } from './components/StudentSelector';
 import { LetterPicker } from './components/LetterPicker';
@@ -12,6 +13,8 @@ import { IssuedCertificatesView } from './components/IssuedCertificatesView';
 import { AdminControlModal } from './components/AdminControlModal';
 import { StudyMaterialsStudio } from './components/StudyMaterialsStudio';
 import { PresentationsLibraryView } from './components/PresentationsLibraryView';
+import { MyGamesStudio } from './components/MyGamesStudio';
+import { OwnerDeleteGuardModal } from './components/OwnerDeleteGuardModal';
 import { CERTIFICATE_THEMES } from './components/ChildCertificate';
 import {
   FileText,
@@ -23,11 +26,14 @@ import {
   BookOpen,
   Plus,
   Play,
+  Gamepad2,
+  Shapes,
 } from 'lucide-react';
 import {
   AppStage,
   ArabicLetter,
   BrandSettings,
+  ClassroomGame,
   IssuedCertificate,
   Question,
   QuizConfig,
@@ -50,9 +56,19 @@ import {
   loadBrandSettings,
   saveBrandSettingsLocal,
 } from './utils/storage';
+import { DEFAULT_CLASSROOM_GAMES } from './data/defaultGames';
+import {
+  loadLocalClassroomGames,
+  saveLocalClassroomGame,
+  saveAllLocalClassroomGames,
+  deleteLocalClassroomGame,
+} from './utils/gameStorage';
 import { generateQuizQuestions } from './utils/questionGenerator';
 import { sound } from './utils/audio';
 import {
+  auth,
+  isOwnerUser,
+  subscribeOwnerAuth,
   syncLocalDataToFirestore,
   subscribeStudents,
   subscribeCertificates,
@@ -68,9 +84,15 @@ import {
   subscribeBrandSettings,
   saveBrandSettingsToFirestore,
   subscribeStudyMaterials,
+  deleteStudyMaterialFromFirestore,
   subscribePresentations,
   savePresentationToFirestore,
   deletePresentationFromFirestore,
+  subscribeClassroomGames,
+  saveClassroomGameToFirestore,
+  deleteClassroomGameFromFirestore,
+  subscribeWhiteboardDrawing,
+  saveWhiteboardDrawingToFirestore,
 } from './firebase';
 import {
   saveLocalPresentation,
@@ -128,10 +150,63 @@ export default function App() {
   const [editingPresentation, setEditingPresentation] = useState<SavedPresentation | null>(null);
   const [openExternalPptxModal, setOpenExternalPptxModal] = useState(false);
 
+  // My Games Studio ("ألعابي") initialized with 18 editable games merged with local saves
+  const [classroomGames, setClassroomGames] = useState<ClassroomGame[]>(() => {
+    const localMap = loadLocalClassroomGames();
+    const mergedDefaults = DEFAULT_CLASSROOM_GAMES.map((g) => localMap[g.id] || g);
+    const defaultIds = new Set(DEFAULT_CLASSROOM_GAMES.map((g) => g.id));
+    const extraCustom = Object.values(localMap).filter((g) => !defaultIds.has(g.id));
+    return [...mergedDefaults, ...extraCustom];
+  });
+  const [launchGameId, setLaunchGameId] = useState<string | null>(null);
+
+  // Owner-only deletion lock state
+  const [ownerUser, setOwnerUser] = useState<User | null>(null);
+  const [ownerModalState, setOwnerModalState] = useState<{
+    isOpen: boolean;
+    actionLabel: string | null;
+    execute?: () => Promise<void>;
+    resolve?: (ok: boolean) => void;
+  }>({ isOpen: false, actionLabel: null });
+
   // Track explicitly deleted certificate IDs so snapshot merges never resurrect them
   const deletedCertIdsRef = useRef<Set<string>>(new Set());
 
-  // Direct Firestore startup sync & real-time subscriptions (no login)
+  // Subscribe to verified owner authentication state
+  useEffect(() => {
+    return subscribeOwnerAuth((u) => setOwnerUser(u));
+  }, []);
+
+  const requestOwnerProtectedDelete = (
+    actionLabel: string,
+    execute: () => Promise<void>
+  ): Promise<boolean> => {
+    if (isOwnerUser(auth.currentUser)) {
+      return execute()
+        .then(() => true)
+        .catch((err) => {
+          console.error('Owner delete error (prompting re-verification):', err);
+          return new Promise<boolean>((resolve) => {
+            setOwnerModalState({
+              isOpen: true,
+              actionLabel,
+              execute,
+              resolve,
+            });
+          });
+        });
+    }
+    return new Promise<boolean>((resolve) => {
+      setOwnerModalState({
+        isOpen: true,
+        actionLabel,
+        execute,
+        resolve,
+      });
+    });
+  };
+
+  // Direct Firestore startup sync & real-time subscriptions (no login for teaching/reading)
   useEffect(() => {
     let isMounted = true;
     let unsubStudents: (() => void) | null = null;
@@ -140,6 +215,8 @@ export default function App() {
     let unsubBrand: (() => void) | null = null;
     let unsubMaterials: (() => void) | null = null;
     let unsubPresentations: (() => void) | null = null;
+    let unsubGames: (() => void) | null = null;
+    let unsubWhiteboard: (() => void) | null = null;
 
     // Immediately load locally cached presentations so the list appears right away
     getAllLocalPresentations().then((localDecks) => {
@@ -209,6 +286,25 @@ export default function App() {
           }));
         });
       });
+
+      unsubGames = subscribeClassroomGames((remoteGames) => {
+        if (!remoteGames || remoteGames.length === 0) return;
+        setClassroomGames((prev) => {
+          const byId = new Map<string, ClassroomGame>();
+          for (const g of prev) byId.set(g.id, g);
+          for (const rg of remoteGames) byId.set(rg.id, rg);
+          const defaultOrder = DEFAULT_CLASSROOM_GAMES.map((g) => byId.get(g.id) || g);
+          const defaultIdSet = new Set(DEFAULT_CLASSROOM_GAMES.map((g) => g.id));
+          const customOnes = Array.from(byId.values()).filter((g) => !defaultIdSet.has(g.id));
+          const merged = [...defaultOrder, ...customOnes];
+          saveAllLocalClassroomGames(merged);
+          return merged;
+        });
+      });
+
+      unsubWhiteboard = subscribeWhiteboardDrawing((remoteDrawing) => {
+        setWhiteboardDrawingUrl(remoteDrawing);
+      });
     };
 
     initFirestore();
@@ -221,6 +317,8 @@ export default function App() {
       if (unsubBrand) unsubBrand();
       if (unsubMaterials) unsubMaterials();
       if (unsubPresentations) unsubPresentations();
+      if (unsubGames) unsubGames();
+      if (unsubWhiteboard) unsubWhiteboard();
     };
   }, []);
 
@@ -246,30 +344,32 @@ export default function App() {
     );
   };
 
-  const handleRemoveStudent = (id: string) => {
-    const updated = students.filter((s) => s.id !== id);
-    setStudents(updated);
-    saveStudents(updated);
-    setSelectedStudentIds((prev) => prev.filter((sid) => sid !== id));
-    if (currentStudent?.id === id) {
-      setCurrentStudent(null);
-    }
-
-    deleteStudentFromFirestore(id).catch((e) =>
-      console.error('Failed to delete student from Firebase:', e)
-    );
+  const handleRemoveStudent = (id: string): Promise<boolean> => {
+    const target = students.find((s) => s.id === id);
+    return requestOwnerProtectedDelete(`حذف الطالب: ${target?.name || ''}`, async () => {
+      await deleteStudentFromFirestore(id);
+      setStudents((prev) => {
+        const updated = prev.filter((s) => s.id !== id);
+        saveStudents(updated);
+        return updated;
+      });
+      setSelectedStudentIds((prev) => prev.filter((sid) => sid !== id));
+      if (currentStudent?.id === id) {
+        setCurrentStudent(null);
+      }
+    });
   };
 
-  const handleClearAllStudents = () => {
-    const idsToDelete = students.map((s) => s.id);
-    setStudents([]);
-    saveStudents([]);
-    setSelectedStudentIds([]);
-    setCurrentStudent(null);
-
-    deleteStudentsBatchFromFirestore(idsToDelete).catch((e) =>
-      console.error('Failed to delete all students from Firebase:', e)
-    );
+  const handleClearAllStudents = (): Promise<boolean> => {
+    const count = students.length;
+    return requestOwnerProtectedDelete(`حذف جميع الطلاب (${count})`, async () => {
+      const idsToDelete = students.map((s) => s.id);
+      await deleteStudentsBatchFromFirestore(idsToDelete);
+      setStudents([]);
+      saveStudents([]);
+      setSelectedStudentIds([]);
+      setCurrentStudent(null);
+    });
   };
 
   // Word manager updates
@@ -282,16 +382,16 @@ export default function App() {
     );
   };
 
-  const handleDeleteWord = (id: string) => {
-    const updated = deleteCustomWord(id);
-    setWords(updated);
-
-    deleteCustomWordFromFirestore(id).catch((e) =>
-      console.error('Failed to delete word from Firebase:', e)
-    );
+  const handleDeleteWord = (id: string): Promise<boolean> => {
+    const target = words.find((w) => w.id === id);
+    return requestOwnerProtectedDelete(`حذف الكلمة: ${target?.word || ''}`, async () => {
+      await deleteCustomWordFromFirestore(id);
+      const updated = deleteCustomWord(id);
+      setWords(updated);
+    });
   };
 
-  // Certificate theme & deletion updates
+  // Certificate theme & owner-only deletion updates
   const handleUpdateCertificateTheme = (certId: string, themeId: string) => {
     setIssuedCertificates((prev) => {
       const updated = prev.map((c) => (c.id === certId ? { ...c, themeId } : c));
@@ -306,21 +406,23 @@ export default function App() {
     );
   };
 
-  const handleDeleteCertificate = async (certId: string) => {
-    deletedCertIdsRef.current.add(certId);
-    setIssuedCertificates((prev) => {
-      const updated = prev.filter((c) => c.id !== certId);
-      saveCertificatesLocal(updated);
-      return updated;
-    });
-    if (certId === activeCertificateId) {
-      setActiveCertificateId(null);
-    }
-    try {
-      await deleteCertificateFromFirestore(certId);
-    } catch (e) {
-      console.error('Failed to delete certificate from Firebase:', e);
-    }
+  const handleDeleteCertificate = (certId: string): Promise<boolean> => {
+    const target = issuedCertificates.find((c) => c.id === certId);
+    return requestOwnerProtectedDelete(
+      `حذف شهادة الطالب: ${target?.studentName || ''}`,
+      async () => {
+        await deleteCertificateFromFirestore(certId);
+        deletedCertIdsRef.current.add(certId);
+        setIssuedCertificates((prev) => {
+          const updated = prev.filter((c) => c.id !== certId);
+          saveCertificatesLocal(updated);
+          return updated;
+        });
+        if (certId === activeCertificateId) {
+          setActiveCertificateId(null);
+        }
+      }
+    );
   };
 
   // Sound toggle
@@ -467,14 +569,59 @@ export default function App() {
     await savePresentationToFirestore(deck);
   };
 
-  const handleDeleteSavedPresentation = async (id: string) => {
-    setSavedPresentations((prev) => prev.filter((p) => p.id !== id));
-    await Promise.all([
-      deleteLocalPresentation(id),
-      deletePresentationFromFirestore(id).catch((e) =>
-        console.error('Failed to delete presentation from Firebase:', e)
-      ),
-    ]);
+  const handleDeleteSavedPresentation = (id: string): Promise<boolean> => {
+    const target = savedPresentations.find((p) => p.id === id);
+    return requestOwnerProtectedDelete(
+      `حذف العرض التقديمي: ${target?.title || ''}`,
+      async () => {
+        await deletePresentationFromFirestore(id);
+        await deleteLocalPresentation(id);
+        setSavedPresentations((prev) => prev.filter((p) => p.id !== id));
+      }
+    );
+  };
+
+  const handleDeleteStudyMaterial = (materialId: string): Promise<boolean> => {
+    const target = studyMaterials.find((m) => m.id === materialId);
+    return requestOwnerProtectedDelete(
+      `حذف الكتاب / الملف: ${target?.title || ''}`,
+      async () => {
+        await deleteStudyMaterialFromFirestore(materialId);
+        setStudyMaterials((prev) => prev.filter((m) => m.id !== materialId));
+      }
+    );
+  };
+
+  const handleSaveWhiteboardDrawing = (dataUrl: string | null) => {
+    setWhiteboardDrawingUrl(dataUrl);
+    saveWhiteboardDrawingToFirestore(dataUrl).catch((e) =>
+      console.error('Failed to persist whiteboard drawing to Firebase:', e)
+    );
+  };
+
+  const handleSaveClassroomGame = async (updatedGame: ClassroomGame) => {
+    saveLocalClassroomGame(updatedGame);
+    setClassroomGames((prev) => {
+      const exists = prev.some((g) => g.id === updatedGame.id);
+      if (exists) {
+        return prev.map((g) => (g.id === updatedGame.id ? updatedGame : g));
+      }
+      return [...prev, updatedGame];
+    });
+    try {
+      await saveClassroomGameToFirestore(updatedGame);
+    } catch (e) {
+      console.error('Failed to save custom game to Firebase:', e);
+    }
+  };
+
+  const handleDeleteClassroomGame = (gameId: string): Promise<boolean> => {
+    const target = classroomGames.find((g) => g.id === gameId);
+    return requestOwnerProtectedDelete(`حذف اللعبة: ${target?.title || ''}`, async () => {
+      await deleteClassroomGameFromFirestore(gameId);
+      deleteLocalClassroomGame(gameId);
+      setClassroomGames((prev) => prev.filter((g) => g.id !== gameId));
+    });
   };
 
   const isToolFullscreenStage =
@@ -482,11 +629,12 @@ export default function App() {
     stage === 'presentations_library' ||
     stage === 'whiteboard' ||
     stage === 'issued_certificates' ||
-    stage === 'study_materials';
+    stage === 'study_materials' ||
+    stage === 'my_games';
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col selection:bg-amber-200">
-      {/* Top Navigation (No login UI) */}
+      {/* Top Navigation */}
       <Navbar
         stage={stage}
         currentStudent={currentStudent}
@@ -499,6 +647,10 @@ export default function App() {
         brandSettings={brandSettings}
         isAdminControlOpen={isAdminControlOpen}
         onOpenAdminControl={() => setIsAdminControlOpen(true)}
+        ownerUser={ownerUser}
+        onOpenOwnerAuth={() =>
+          setOwnerModalState({ isOpen: true, actionLabel: null })
+        }
       />
 
       {/* Stage Step Indicator Banner */}
@@ -779,6 +931,65 @@ export default function App() {
               </span>
             </div>
           </div>
+
+          {/* Prominent Large Rectangular Card: العابي (18+ Editable Classroom Games & اللعبة التقليدية) */}
+          <div
+            id="card-my-games"
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              sound.playClick();
+              setLaunchGameId(null);
+              setStage('my_games');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                sound.playClick();
+                setLaunchGameId(null);
+                setStage('my_games');
+              }
+            }}
+            className="w-full text-right rounded-2xl bg-gradient-to-l from-violet-700 via-purple-700 to-fuchsia-700 hover:brightness-105 text-white px-6 py-4 sm:px-8 sm:py-5 shadow-md border border-violet-400/40 transition-all cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-4 group"
+          >
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-white/15 backdrop-blur-xs text-amber-300 flex items-center justify-center shrink-0 border border-white/25 shadow-sm">
+                <Gamepad2 className="w-7 h-7" />
+              </div>
+              <div>
+                <div className="text-xl sm:text-2xl font-black tracking-tight text-white flex items-center gap-2.5 flex-wrap">
+                  <span>العابي</span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-xs font-black tabular-nums">
+                    {classroomGames.length} لعبة
+                  </span>
+                </div>
+                <div className="text-xs sm:text-sm font-medium text-purple-100 mt-0.5">
+                  ١٨ لعبة تعليمية متنوعة وقابلة للتعديل في الصور والاختيارات · تشمل «لعبة تقليدية» للأشكال الحرة
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 self-end sm:self-center shrink-0 flex-wrap">
+              <button
+                id="btn-quick-traditional-game"
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  sound.playClick();
+                  setLaunchGameId('game_traditional');
+                  setStage('my_games');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs sm:text-sm shadow-md active:scale-95 transition-all whitespace-nowrap"
+              >
+                <Shapes className="w-4 h-4" />
+                <span>لعبة تقليدية</span>
+              </button>
+              <span className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-violet-950 group-hover:bg-purple-50 font-black text-sm transition-colors whitespace-nowrap">
+                <span>فتح الألعاب</span>
+                <ArrowLeft className="w-4 h-4" />
+              </span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -789,7 +1000,7 @@ export default function App() {
           <SmartWhiteboard
             onBack={handleResetToStudents}
             initialDrawingDataUrl={whiteboardDrawingUrl}
-            onSaveDrawingDataUrl={setWhiteboardDrawingUrl}
+            onSaveDrawingDataUrl={handleSaveWhiteboardDrawing}
             onSwitchToBook={() => {
               setOpenAddMaterialModal(false);
               setStage('study_materials');
@@ -808,6 +1019,7 @@ export default function App() {
             activeMaterialId={activeStudyMaterialId}
             onSelectMaterial={setActiveStudyMaterialId}
             onMaterialsChange={setStudyMaterials}
+            onDeleteMaterial={handleDeleteStudyMaterial}
             initialOpenAddModal={openAddMaterialModal}
             onClearInitialOpenAddModal={() => setOpenAddMaterialModal(false)}
             onSwitchToWhiteboard={() => setStage('whiteboard')}
@@ -854,6 +1066,19 @@ export default function App() {
             onDeletePresentation={handleDeleteSavedPresentation}
             initialOpenExternalModal={openExternalPptxModal}
             onClearInitialOpenExternalModal={() => setOpenExternalPptxModal(false)}
+            onBack={handleResetToStudents}
+          />
+        )}
+
+        {/* My Games Studio ("العابي") */}
+        {stage === 'my_games' && (
+          <MyGamesStudio
+            games={classroomGames}
+            words={words}
+            initialGameId={launchGameId}
+            onClearInitialGameId={() => setLaunchGameId(null)}
+            onSaveGame={handleSaveClassroomGame}
+            onDeleteCustomGame={handleDeleteClassroomGame}
             onBack={handleResetToStudents}
           />
         )}
@@ -942,6 +1167,27 @@ export default function App() {
           setBrandSettings(newSettings);
           saveBrandSettingsLocal(newSettings);
           await saveBrandSettingsToFirestore(newSettings);
+        }}
+      />
+
+      {/* Owner-Only Deletion Verification Guard Modal */}
+      <OwnerDeleteGuardModal
+        isOpen={ownerModalState.isOpen}
+        ownerUser={ownerUser}
+        actionLabel={ownerModalState.actionLabel}
+        onConfirmAuthorizedAction={
+          ownerModalState.execute
+            ? async () => {
+                const exec = ownerModalState.execute;
+                const resolver = ownerModalState.resolve;
+                if (exec) await exec();
+                resolver?.(true);
+              }
+            : undefined
+        }
+        onClose={() => {
+          ownerModalState.resolve?.(false);
+          setOwnerModalState({ isOpen: false, actionLabel: null });
         }}
       />
 

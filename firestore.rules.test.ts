@@ -122,4 +122,77 @@ export const DIRTY_DOZEN_PAYLOADS: SecurityTestCase[] = [
     payload: { id: 'stu_hacked', name: 'زياد' },
     expectedOutcome: 'PERMISSION_DENIED',
   },
+  {
+    id: 13,
+    name: 'ClassroomGame Invalid Engine Enum Rejected',
+    collectionPath: '/customGames/game_bad',
+    operation: 'create',
+    payload: { id: 'game_bad', title: 'لعبة', description: 'وصف', engine: 'unknown_engine', accentColor: '#F97316', iconName: 'Gamepad2', categoryLabel: 'عام', items: [] },
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 14,
+    name: 'ClassroomGame Traditional ShapeCount Over Max Rejected',
+    collectionPath: '/customGames/game_traditional',
+    operation: 'update',
+    payload: {
+      traditionalConfig: {
+        defaultShape: 'circle',
+        shapeCount: 999,
+        hasStartedBoard: true,
+        cells: []
+      }
+    },
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 15,
+    name: 'Unauthenticated Certificate Deletion Forbidden (Owner Only)',
+    collectionPath: '/certificates/cert_1',
+    operation: 'delete',
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 16,
+    name: 'Unauthenticated Study Material Deletion Forbidden (Owner Only)',
+    collectionPath: '/studyMaterials/mat_1',
+    operation: 'delete',
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 17,
+    name: 'Unauthenticated Presentation Deletion Forbidden (Owner Only)',
+    collectionPath: '/presentations/pres_1',
+    operation: 'delete',
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 18,
+    name: 'Unauthenticated Material Chunk Deletion Forbidden (Owner Only)',
+    collectionPath: '/studyMaterials/mat_1/chunks/c_0',
+    operation: 'delete',
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 19,
+    name: 'Oversized MaterialChunk Data Payload Rejected',
+    collectionPath: '/studyMaterials/mat_1/chunks/c_0',
+    operation: 'create',
+    payload: {
+      id: 'c_0',
+      materialId: 'mat_1',
+      chunkIndex: 0,
+      totalChunks: 1,
+      mimeType: 'application/pdf',
+      data: 'x'.repeat(500000),
+    },
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
+  {
+    id: 20,
+    name: 'Whiteboard Deletion Forbidden',
+    collectionPath: '/whiteboards/main',
+    operation: 'delete',
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
 ];

@@ -8,6 +8,16 @@ service cloud.firestore {
     }
 
     // 2. Hardened Global Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwnerAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'mazenmahrous31@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
@@ -79,9 +89,9 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    // 4. Direct Classroom Collections (No Login Required; Zero PII)
+    // 4. Direct Classroom Collections (Reads & Creations Open; Deletions Strictly Owner-Only)
 
-    // Classroom Students
+    // Permanent Students (Deletions restricted strictly to Owner)
     match /students/{studentId} {
       allow get: if isValidId(studentId);
       allow list: if true;
@@ -96,10 +106,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarColor']);
 
-      allow delete: if isValidId(studentId);
+      allow delete: if isValidId(studentId) && isOwnerAdmin();
     }
 
-    // Issued Certificates Archive (Teacher can view, switch theme, or delete)
+    // Permanent Issued Certificates Archive (Deletions restricted strictly to Owner)
     match /certificates/{certId} {
       allow get: if isValidId(certId);
       allow list: if true;
@@ -120,10 +130,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['themeId', 'updatedAt']);
 
-      allow delete: if isValidId(certId);
+      allow delete: if isValidId(certId) && isOwnerAdmin();
     }
 
-    // Teacher Custom Words & Compressed Images
+    // Teacher Custom Words & Compressed Images (Deletions restricted strictly to Owner)
     match /customWords/{wordId} {
       allow get: if isValidId(wordId);
       allow list: if true;
@@ -134,7 +144,7 @@ service cloud.firestore {
 
       allow update: if false;
 
-      allow delete: if isValidId(wordId);
+      allow delete: if isValidId(wordId) && isOwnerAdmin();
     }
 
     function isValidBranding(data) {
@@ -147,7 +157,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Platform Branding Settings (Logo, Letter, Color)
+    // Platform Branding Settings (Logo, Letter, Color — never deleted)
     match /settings/{settingId} {
       allow get: if settingId == 'branding';
       allow list: if false;
@@ -161,6 +171,32 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['logoUrl', 'badgeChar', 'badgeColor', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    function isValidWhiteboardState(data) {
+      return data.keys().hasAll(['id', 'imageData', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'imageData', 'updatedAt'])
+        && data.id is string && data.id == 'main'
+        && data.imageData is string && data.imageData.size() <= 500000
+        && data.updatedAt is timestamp;
+    }
+
+    // Persistent Smart Whiteboard Ink Snapshot
+    match /whiteboards/{boardId} {
+      allow get: if boardId == 'main';
+      allow list: if false;
+
+      allow create: if boardId == 'main'
+        && isValidWhiteboardState(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if boardId == 'main'
+        && isValidWhiteboardState(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['imageData', 'updatedAt']);
 
       allow delete: if false;
     }
@@ -183,6 +219,22 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMaterialChunk(data, materialId, chunkKey) {
+      return data.keys().hasAll([
+          'id', 'materialId', 'chunkIndex', 'totalChunks', 'mimeType', 'data', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'materialId', 'chunkIndex', 'totalChunks', 'mimeType', 'data', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id) && data.id == chunkKey && data.id.size() <= 40
+        && data.materialId is string && isValidId(data.materialId) && data.materialId == materialId
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 500
+        && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 500
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 450000
+        && data.updatedAt is timestamp;
+    }
+
     function isValidMaterialAnnotation(data, materialId, pageKey) {
       return data.keys().hasAll(['id', 'materialId', 'pageNumber', 'imageData', 'updatedAt'])
         && data.keys().hasOnly(['id', 'materialId', 'pageNumber', 'imageData', 'updatedAt'])
@@ -193,7 +245,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Classroom Study Materials & Page Annotations
+    // Classroom Study Materials, Chunked Binary Storage & Page Annotations
     match /studyMaterials/{materialId} {
       allow get: if isValidId(materialId);
       allow list: if true;
@@ -210,7 +262,30 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'pageCount', 'lastPage', 'updatedAt']);
 
-      allow delete: if isValidId(materialId);
+      allow delete: if isValidId(materialId) && isOwnerAdmin();
+
+      match /chunks/{chunkKey} {
+        allow get: if isValidId(materialId) && isValidId(chunkKey);
+        allow list: if isValidId(materialId);
+
+        allow create: if isValidId(materialId)
+          && isValidId(chunkKey)
+          && isValidMaterialChunk(incoming(), materialId, chunkKey)
+          && exists(/databases/$(database)/documents/studyMaterials/$(materialId))
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(materialId)
+          && isValidId(chunkKey)
+          && isValidMaterialChunk(incoming(), materialId, chunkKey)
+          && exists(/databases/$(database)/documents/studyMaterials/$(materialId))
+          && incoming().id == existing().id
+          && incoming().materialId == existing().materialId
+          && incoming().chunkIndex == existing().chunkIndex
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['totalChunks', 'mimeType', 'data', 'updatedAt']);
+
+        allow delete: if isValidId(materialId) && isValidId(chunkKey) && isOwnerAdmin();
+      }
 
       match /annotations/{pageKey} {
         allow get: if isValidId(materialId) && isValidId(pageKey);
@@ -232,7 +307,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['imageData', 'updatedAt']);
 
-        allow delete: if isValidId(materialId) && isValidId(pageKey);
+        allow delete: if isValidId(materialId) && isValidId(pageKey) && isOwnerAdmin();
       }
     }
 
@@ -274,7 +349,7 @@ service cloud.firestore {
         && data.letterId is string && data.letterId.size() >= 1 && data.letterId.size() <= 40
         && data.letterChar is string && data.letterChar.size() >= 1 && data.letterChar.size() <= 10
         && data.letterName is string && data.letterName.size() >= 1 && data.letterName.size() <= 40
-        && data.slideCount is number && data.slideCount >= 1 && data.slideCount <= 100
+        && data.slideCount is number && data.slideCount >= 1 && data.slideCount <= 250
         && data.transitionEnabled is bool
         && data.transitionType is string && data.transitionType in ['none', 'fade', 'slide', 'zoom', 'flip', 'curtain', 'cube']
         && (!('isExternal' in data) || data.isExternal is bool)
@@ -290,7 +365,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'presentationId', 'slideIndex', 'slideData', 'updatedAt'])
         && data.id is string && isValidId(data.id) && data.id == slideKey && data.id.size() <= 40
         && data.presentationId is string && isValidId(data.presentationId) && data.presentationId == presentationId
-        && data.slideIndex is number && data.slideIndex >= 0 && data.slideIndex <= 100
+        && data.slideIndex is number && data.slideIndex >= 0 && data.slideIndex <= 250
         && data.slideData is map
         && data.slideData.keys().hasAll(['id', 'kind', 'layoutVariant', 'title', 'subtitle', 'items', 'teacherNote'])
         && data.slideData.keys().hasOnly([
@@ -312,7 +387,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'presentationId', 'slideIndex', 'imageData', 'updatedAt'])
         && data.id is string && isValidId(data.id) && data.id == annKey && data.id.size() <= 40
         && data.presentationId is string && isValidId(data.presentationId) && data.presentationId == presentationId
-        && data.slideIndex is number && data.slideIndex >= 0 && data.slideIndex <= 100
+        && data.slideIndex is number && data.slideIndex >= 0 && data.slideIndex <= 250
         && data.imageData is string && data.imageData.size() <= 500000
         && data.updatedAt is timestamp;
     }
@@ -338,7 +413,7 @@ service cloud.firestore {
           'isExternal', 'externalType', 'externalUrl', 'updatedAt'
         ]);
 
-      allow delete: if isValidId(presentationId);
+      allow delete: if isValidId(presentationId) && isOwnerAdmin();
 
       match /slides/{slideKey} {
         allow get: if isValidId(presentationId) && isValidId(slideKey);
@@ -359,7 +434,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['slideIndex', 'slideData', 'updatedAt']);
 
-        allow delete: if isValidId(presentationId) && isValidId(slideKey);
+        allow delete: if isValidId(presentationId) && isValidId(slideKey) && isOwnerAdmin();
       }
 
       match /annotations/{annKey} {
@@ -382,8 +457,75 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['imageData', 'updatedAt']);
 
-        allow delete: if isValidId(presentationId) && isValidId(annKey);
+        allow delete: if isValidId(presentationId) && isValidId(annKey) && isOwnerAdmin();
       }
+    }
+
+    function isValidTraditionalConfig(tc) {
+      return tc is map
+        && tc.keys().hasAll(['defaultShape', 'shapeCount', 'hasStartedBoard', 'cells'])
+        && tc.keys().hasOnly(['defaultShape', 'shapeCount', 'hasStartedBoard', 'cells'])
+        && tc.defaultShape is string
+        && tc.defaultShape in ['circle', 'square', 'triangle', 'star', 'hexagon', 'diamond', 'heart', 'rounded']
+        && tc.shapeCount is number && tc.shapeCount >= 1 && tc.shapeCount <= 30
+        && tc.hasStartedBoard is bool
+        && tc.cells is list && tc.cells.size() <= 30
+        && (tc.cells.size() == 0 || tc.cells[0] is map);
+    }
+
+    function isValidClassroomGame(data, gameId) {
+      return data.keys().hasAll([
+          'id', 'title', 'description', 'engine', 'accentColor', 'iconName',
+          'categoryLabel', 'items', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'engine', 'accentColor', 'iconName',
+          'categoryLabel', 'categories', 'items', 'traditionalConfig', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id) && data.id == gameId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.description is string && data.description.size() <= 400
+        && data.engine is string && data.engine in [
+          'traditional_shapes', 'mcq', 'true_false', 'memory_match', 'connect_pairs',
+          'spin_wheel', 'category_sort', 'fill_blank', 'word_scramble', 'whack_correct',
+          'mystery_boxes', 'board_race', 'reveal_picture', 'sequence_order', 'odd_one_out'
+        ]
+        && data.accentColor is string && data.accentColor.size() >= 4 && data.accentColor.size() <= 20
+        && data.iconName is string && data.iconName.size() >= 1 && data.iconName.size() <= 40
+        && data.categoryLabel is string && data.categoryLabel.size() >= 1 && data.categoryLabel.size() <= 60
+        && (!('categories' in data) || (
+          data.categories is list
+          && data.categories.size() <= 10
+          && (data.categories.size() == 0 || (data.categories[0] is string && data.categories[0].size() <= 120))
+        ))
+        && data.items is list && data.items.size() <= 60
+        && (data.items.size() == 0 || data.items[0] is map)
+        && (!('traditionalConfig' in data) || isValidTraditionalConfig(data.traditionalConfig))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Customizable Classroom Educational Games & "لعبة تقليدية" (Deletions restricted strictly to Owner)
+    match /customGames/{gameId} {
+      allow get: if isValidId(gameId);
+      allow list: if true;
+
+      allow create: if isValidId(gameId)
+        && isValidClassroomGame(incoming(), gameId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(gameId)
+        && isValidClassroomGame(incoming(), gameId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'engine', 'accentColor', 'iconName',
+          'categoryLabel', 'categories', 'items', 'traditionalConfig', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(gameId) && isOwnerAdmin();
     }
   }
 }

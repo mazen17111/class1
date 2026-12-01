@@ -43,7 +43,9 @@ import {
 import {
   saveStudyMaterialToFirestore,
   updateStudyMaterialProgressInFirestore,
-  deleteStudyMaterialFromFirestore,
+  uploadStudyMaterialChunksToFirestore,
+  fetchStudyMaterialFileFromFirestore,
+  hasStudyMaterialChunksInFirestore,
   fetchMaterialAnnotationsFromFirestore,
   saveMaterialAnnotationToFirestore,
 } from '../firebase';
@@ -69,6 +71,7 @@ interface StudyMaterialsStudioProps {
   activeMaterialId: string | null;
   onSelectMaterial: (id: string | null) => void;
   onMaterialsChange: (updater: (prev: StudyMaterial[]) => StudyMaterial[]) => void;
+  onDeleteMaterial: (id: string) => Promise<boolean>;
   initialOpenAddModal?: boolean;
   onClearInitialOpenAddModal?: () => void;
   onSwitchToWhiteboard: () => void;
@@ -222,6 +225,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
   activeMaterialId,
   onSelectMaterial,
   onMaterialsChange,
+  onDeleteMaterial,
   initialOpenAddModal = false,
   onClearInitialOpenAddModal,
   onSwitchToWhiteboard,
@@ -236,6 +240,9 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
   const [titleInput, setTitleInput] = useState('');
   const [urlInput, setUrlInput] = useState('');
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number } | null>(
+    null
+  );
   const [uploadError, setUploadError] = useState('');
 
   // Book Viewer state
@@ -677,16 +684,13 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       setAnnotationsByPage(merged);
 
       try {
-        const localFile = await getLocalMaterialFile(activeMaterial.id);
-        if (cancelled) return;
-
-        if (localFile) {
+        const openBinaryMaterial = async (fileData: { buffer: ArrayBuffer; mimeType: string }) => {
           if (
-            localFile.mimeType.includes('pdf') ||
+            fileData.mimeType.includes('pdf') ||
             activeMaterial.sourceType === 'pdf_file'
           ) {
             const loadingTask = pdfjsLib.getDocument({
-              data: localFile.buffer.slice(0),
+              data: fileData.buffer.slice(0),
               ...PDFJS_COMMON_OPTIONS,
             });
             activeLoadingTask = loadingTask;
@@ -711,8 +715,8 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
             return;
           }
 
-          const blob = new Blob([localFile.buffer], {
-            type: localFile.mimeType || 'image/png',
+          const blob = new Blob([fileData.buffer], {
+            type: fileData.mimeType || 'image/png',
           });
           const objUrl = URL.createObjectURL(blob);
           objectUrlRef.current = objUrl;
@@ -720,7 +724,45 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
           setTotalPages(1);
           setCurrentPage(1);
           setRenderMode('image');
+        };
+
+        const localFile = await getLocalMaterialFile(activeMaterial.id);
+        if (cancelled) return;
+
+        if (localFile) {
+          // Silently verify this local file is also backed up into Firestore chunks
+          if (activeMaterial.sourceType !== 'url') {
+            hasStudyMaterialChunksInFirestore(activeMaterial.id)
+              .then((exists) => {
+                if (!exists && !cancelled && localFile.buffer.byteLength > 0) {
+                  uploadStudyMaterialChunksToFirestore(
+                    activeMaterial.id,
+                    localFile.buffer,
+                    localFile.mimeType || 'application/pdf'
+                  ).catch(() => {});
+                }
+              })
+              .catch(() => {});
+          }
+          await openBinaryMaterial(localFile);
           return;
+        }
+
+        // If missing locally (e.g. cleared browser cache or opened from another device), fetch binary chunks from Firebase!
+        if (activeMaterial.sourceType !== 'url') {
+          const remoteFile = await fetchStudyMaterialFileFromFirestore(activeMaterial.id).catch(
+            () => null
+          );
+          if (cancelled) return;
+          if (remoteFile) {
+            await saveLocalMaterialFile(
+              activeMaterial.id,
+              remoteFile.buffer,
+              remoteFile.mimeType
+            );
+            await openBinaryMaterial(remoteFile);
+            return;
+          }
         }
 
         if (activeMaterial.inlineImage) {
@@ -1152,12 +1194,13 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     link.click();
   };
 
-  // Upload from Device Handler
+  // Upload from Device Handler (Saves metadata + full file binary chunks in Firebase Firestore)
   const handleDeviceFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setUploadError('');
     setIsUploading(true);
+    setUploadProgress(null);
 
     try {
       const isPdf =
@@ -1172,6 +1215,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
 
       const buffer = await file.arrayBuffer();
       const id = `mat_${Date.now()}`;
+      const mimeType = file.type || (isPdf ? 'application/pdf' : 'image/png');
       const defaultTitle =
         titleInput.trim() ||
         file.name.replace(/\.[^/.]+$/, '').slice(0, 120) ||
@@ -1194,11 +1238,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
         inlineImage = compressed.dataUrl;
       }
 
-      await saveLocalMaterialFile(
-        id,
-        buffer,
-        file.type || (isPdf ? 'application/pdf' : 'image/png')
-      );
+      await saveLocalMaterialFile(id, buffer, mimeType);
 
       const newMat: StudyMaterial = {
         id,
@@ -1212,9 +1252,14 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
         updatedAtMs: Date.now(),
       };
 
+      // Save parent metadata doc first, then permanently persist full binary chunks in Firestore
+      await saveStudyMaterialToFirestore(newMat);
+      await uploadStudyMaterialChunksToFirestore(id, buffer, mimeType, (cur, tot) =>
+        setUploadProgress({ current: cur, total: tot })
+      );
+
       onMaterialsChange((prev) => [newMat, ...prev]);
       onSelectMaterial(id);
-      await saveStudyMaterialToFirestore(newMat);
 
       sound.playSuccess();
       setTitleInput('');
@@ -1224,9 +1269,14 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       tryEnterFullscreen(document.documentElement);
     } catch (err) {
       console.error('Upload error:', err);
-      setUploadError('تعذر قراءة الملف المختار. يرجى التأكد من أن الملف غير تالف.');
+      const msg =
+        err instanceof Error && err.message.includes('ميجابايت')
+          ? err.message
+          : 'تعذر حفظ الملف في Firebase. يرجى التأكد من الاتصال وسلامة الملف.';
+      setUploadError(msg);
     } finally {
       setIsUploading(false);
+      setUploadProgress(null);
       e.target.value = '';
     }
   };
@@ -1285,16 +1335,16 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
 
   const handleDeleteMaterial = async (id: string) => {
     sound.playClick();
-    onMaterialsChange((prev) => prev.filter((m) => m.id !== id));
+    setConfirmDeleteId(null);
+    const deleted = await onDeleteMaterial(id);
+    if (!deleted) return;
     if (activeMaterial?.id === id) {
       const nextMat = materials.find((m) => m.id !== id) || null;
       onSelectMaterial(nextMat ? nextMat.id : null);
     }
-    setConfirmDeleteId(null);
     await Promise.all([
       deleteLocalMaterialFile(id),
       deleteLocalAnnotationsForMaterial(id),
-      deleteStudyMaterialFromFirestore(id).catch(() => {}),
     ]);
   };
 
@@ -2562,7 +2612,9 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
                   <Upload className="w-8 h-8 text-sky-600" />
                   <span className="text-sm font-black text-sky-950">
                     {isUploading
-                      ? 'جاري تجهيز الملف...'
+                      ? uploadProgress
+                        ? `جاري الحفظ الدائم في Firebase (${uploadProgress.current} / ${uploadProgress.total})...`
+                        : 'جاري تجهيز الملف وحفظه في Firebase...'
                       : 'اضغط لاختيار ملف PDF أو صورة من جهازك'}
                   </span>
                   <span className="text-xs font-medium text-sky-700">

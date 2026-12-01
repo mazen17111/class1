@@ -95,7 +95,8 @@ export type AppStage =
   | 'presentations_library'  // مكتبة العروض التقديمية وشرح الباوربوينت
   | 'whiteboard'             // السبورة الذكية التفاعلية
   | 'issued_certificates'    // أرشيف الشهادات الصادرة
-  | 'study_materials';       // المواد الدراسية والكتابة على الكتب
+  | 'study_materials'        // المواد الدراسية والكتابة على الكتب
+  | 'my_games';              // ألعابي التفاعلية القابلة للتعديل واللعبة التقليدية
 
 export type SlideTransitionType =
   | 'none'
@@ -224,3 +225,79 @@ export interface PresentationSlide {
   swapPositions?: boolean;
   fullBleedImage?: boolean;
 }
+
+export type GameShapeType =
+  | 'circle'
+  | 'square'
+  | 'triangle'
+  | 'star'
+  | 'hexagon'
+  | 'diamond'
+  | 'heart'
+  | 'rounded';
+
+export type TraditionalCellMode = 'word' | 'image' | 'mcq';
+
+export interface TraditionalShapeCell {
+  id: string;
+  index: number;
+  label: string;
+  shape: GameShapeType;
+  color: string;
+  contentMode: TraditionalCellMode;
+  word?: string;
+  image?: string;
+  question?: string;
+  options?: string[];
+  correctIndex?: number;
+  hideContentUntilClick?: boolean;
+}
+
+export type MiniGameEngineType =
+  | 'traditional_shapes'
+  | 'mcq'
+  | 'true_false'
+  | 'memory_match'
+  | 'connect_pairs'
+  | 'spin_wheel'
+  | 'category_sort'
+  | 'fill_blank'
+  | 'word_scramble'
+  | 'whack_correct'
+  | 'mystery_boxes'
+  | 'board_race'
+  | 'reveal_picture'
+  | 'sequence_order'
+  | 'odd_one_out';
+
+export interface EditableGameItem {
+  id: string;
+  prompt: string;
+  subPrompt?: string;
+  image?: string;
+  secondImage?: string;
+  options?: string[];
+  correctIndex?: number;
+  color?: string;
+  isCorrect?: boolean;
+}
+
+export interface ClassroomGame {
+  id: string;
+  title: string;
+  description: string;
+  engine: MiniGameEngineType;
+  accentColor: string;
+  iconName: string;
+  categoryLabel: string;
+  categories?: string[];
+  items: EditableGameItem[];
+  traditionalConfig?: {
+    defaultShape: GameShapeType;
+    shapeCount: number;
+    hasStartedBoard: boolean;
+    cells: TraditionalShapeCell[];
+  };
+  updatedAtMs: number;
+}
+

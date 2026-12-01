@@ -497,44 +497,225 @@
         }
       },
       "required": ["id", "presentationId", "slideIndex", "imageData", "updatedAt"]
+    },
+    "ClassroomGame": {
+      "title": "ClassroomGame",
+      "description": "Customizable classroom educational mini-game or Traditional Shape Board Game",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique game identifier"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Game title"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Game instructions or short summary"
+        },
+        "engine": {
+          "type": "string",
+          "enum": [
+            "traditional_shapes",
+            "mcq",
+            "true_false",
+            "memory_match",
+            "connect_pairs",
+            "spin_wheel",
+            "category_sort",
+            "fill_blank",
+            "word_scramble",
+            "whack_correct",
+            "mystery_boxes",
+            "board_race",
+            "reveal_picture",
+            "sequence_order",
+            "odd_one_out"
+          ],
+          "description": "Interactive game engine mechanic"
+        },
+        "accentColor": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 20,
+          "description": "Primary hex color for the game"
+        },
+        "iconName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Icon key for display"
+        },
+        "categoryLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Category label"
+        },
+        "categories": {
+          "type": "array",
+          "description": "Optional category labels used by sorting or grouping games"
+        },
+        "items": {
+          "type": "array",
+          "description": "Customizable game rounds, pairs, options, words, or images"
+        },
+        "traditionalConfig": {
+          "type": "object",
+          "description": "Shape board configuration for لعبة تقليدية"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description",
+        "engine",
+        "accentColor",
+        "iconName",
+        "categoryLabel",
+        "items",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MaterialChunk": {
+      "title": "MaterialChunk",
+      "description": "Chunked base64 binary segment of an uploaded PDF/book stored permanently in Firestore",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Chunk document key such as c_0"
+        },
+        "materialId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent study material ID"
+        },
+        "chunkIndex": {
+          "type": "number",
+          "description": "0-based chunk index (0..500)"
+        },
+        "totalChunks": {
+          "type": "number",
+          "description": "Total number of chunks (1..500)"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Original file MIME type"
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 450000,
+          "description": "Base64 encoded segment of the uploaded file"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["id", "materialId", "chunkIndex", "totalChunks", "mimeType", "data", "updatedAt"]
+    },
+    "WhiteboardState": {
+      "title": "WhiteboardState",
+      "description": "Persisted Smart Whiteboard drawing canvas snapshot",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Fixed identifier 'main'"
+        },
+        "imageData": {
+          "type": "string",
+          "maxLength": 500000,
+          "description": "Compressed PNG/WebP data URL of current whiteboard ink"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["id", "imageData", "updatedAt"]
     }
   },
   "firestore": {
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/Student" },
-      "description": "Permanent classroom students (no login required, deletions forbidden)"
+      "description": "Permanent classroom students (reads/creations open; deletions restricted strictly to owner admin)"
     },
     "/certificates/{certId}": {
       "schema": { "$ref": "#/entities/IssuedCertificate" },
-      "description": "Archive of issued student certificates (teacher can view, theme-edit, or delete)"
+      "description": "Archive of issued student certificates (deletions restricted strictly to owner admin)"
     },
     "/customWords/{wordId}": {
       "schema": { "$ref": "#/entities/CustomWord" },
-      "description": "Custom vocabulary words and compressed images added by the teacher"
+      "description": "Custom vocabulary words and compressed images added by the teacher (deletions restricted strictly to owner admin)"
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/BrandingSettings" },
-      "description": "Platform settings such as the uploaded or linked teacher logo"
+      "description": "Platform settings such as the uploaded or linked teacher logo (deletions forbidden)"
+    },
+    "/whiteboards/{boardId}": {
+      "schema": { "$ref": "#/entities/WhiteboardState" },
+      "description": "Persistent Smart Whiteboard ink canvas stored in Firestore (deletions forbidden)"
     },
     "/studyMaterials/{materialId}": {
       "schema": { "$ref": "#/entities/StudyMaterial" },
-      "description": "Teacher study materials (books, PDFs, links, and worksheets)"
+      "description": "Teacher study materials metadata (deletions restricted strictly to owner admin)"
+    },
+    "/studyMaterials/{materialId}/chunks/{chunkKey}": {
+      "schema": { "$ref": "#/entities/MaterialChunk" },
+      "description": "Chunked binary file storage for uploaded books and PDFs (deletions restricted strictly to owner admin)"
     },
     "/studyMaterials/{materialId}/annotations/{pageKey}": {
       "schema": { "$ref": "#/entities/MaterialAnnotation" },
-      "description": "Per-page saved teacher annotations for each study material"
+      "description": "Per-page saved teacher annotations for each study material (deletions restricted strictly to owner admin)"
     },
     "/presentations/{presentationId}": {
       "schema": { "$ref": "#/entities/SavedPresentation" },
-      "description": "Saved interactive PowerPoint presentations created by the teacher"
+      "description": "Saved interactive PowerPoint presentations up to 250 slides (deletions restricted strictly to owner admin)"
     },
     "/presentations/{presentationId}/slides/{slideKey}": {
       "schema": { "$ref": "#/entities/SavedPresentationSlide" },
-      "description": "Ordered slides belonging to each saved presentation"
+      "description": "Ordered slides belonging to each saved presentation (deletions restricted strictly to owner admin)"
     },
     "/presentations/{presentationId}/annotations/{annKey}": {
       "schema": { "$ref": "#/entities/PresentationAnnotation" },
-      "description": "Per-slide saved handwriting and highlight annotations for explainer mode"
+      "description": "Per-slide saved handwriting and highlight annotations for explainer mode (deletions restricted strictly to owner admin)"
+    },
+    "/customGames/{gameId}": {
+      "schema": { "$ref": "#/entities/ClassroomGame" },
+      "description": "Teacher-customizable classroom games and Traditional Shape Board Game configurations (deletions restricted strictly to owner admin)"
     }
   }
 }

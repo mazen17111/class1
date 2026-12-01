@@ -7,8 +7,8 @@ import { sound } from '../utils/audio';
 interface StudentSelectorProps {
   students: Student[];
   onAddStudent: (name: string) => void;
-  onRemoveStudent: (id: string) => void;
-  onClearAllStudents?: () => void;
+  onRemoveStudent: (id: string) => Promise<boolean | void> | void;
+  onClearAllStudents?: () => Promise<boolean | void> | void;
   onSelectStudent: (student: Student) => void;
   selectedStudentIds: string[];
   onResetRaffleCycle: () => void;
@@ -468,11 +468,11 @@ export const StudentSelector: React.FC<StudentSelectorProps> = ({
 
                   <button
                     id={`btn-delete-student-${student.id}`}
-                    onClick={(e) => {
+                    onClick={async (e) => {
                       e.stopPropagation();
                       sound.playClick();
-                      onRemoveStudent(student.id);
-                      if (chosenStudent?.id === student.id) {
+                      const res = await onRemoveStudent(student.id);
+                      if (res !== false && chosenStudent?.id === student.id) {
                         setChosenStudent(null);
                       }
                     }}

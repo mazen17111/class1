@@ -65,7 +65,7 @@ interface PresentationsLibraryViewProps {
   onCreateNew: () => void;
   onImportExternalDeck: (deck: SavedPresentation) => Promise<void>;
   onEditPresentation: (presentation: SavedPresentation) => void;
-  onDeletePresentation: (id: string) => Promise<void>;
+  onDeletePresentation: (id: string) => Promise<boolean | void>;
   initialOpenExternalModal?: boolean;
   onClearInitialOpenExternalModal?: () => void;
   onBack: () => void;
@@ -349,7 +349,10 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
       }
 
       try {
-        const remoteSlides = await fetchPresentationSlidesFromFirestore(deck.id);
+        const remoteSlides = await fetchPresentationSlidesFromFirestore(
+          deck.id,
+          deck.slideCount
+        );
         if (remoteSlides.length > 0) {
           const full = normalizeDeckWithTheme(deck, remoteSlides);
           setHydratedSlidesMap((prev) => ({ ...prev, [deck.id]: remoteSlides }));

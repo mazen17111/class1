@@ -22,7 +22,7 @@ import { sound } from '../utils/audio';
 interface IssuedCertificatesViewProps {
   certificates: IssuedCertificate[];
   onUpdateCertificateTheme: (certId: string, themeId: string) => void;
-  onDeleteCertificate: (certId: string) => Promise<void> | void;
+  onDeleteCertificate: (certId: string) => Promise<boolean | void> | void;
   onBack: () => void;
 }
 
@@ -45,8 +45,8 @@ export const IssuedCertificatesView: React.FC<IssuedCertificatesViewProps> = ({
     sound.playClick();
     setDeletingId(certId);
     try {
-      await onDeleteCertificate(certId);
-      if (selectedCert?.id === certId) {
+      const result = await onDeleteCertificate(certId);
+      if (result !== false && selectedCert?.id === certId) {
         setSelectedCert(null);
       }
       setConfirmDeleteId(null);
