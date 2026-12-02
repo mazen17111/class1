@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import {
   ArrowRight,
@@ -18,6 +18,9 @@ import {
 } from 'lucide-react';
 import { ClassroomGame, EditableGameItem } from '../types';
 import { sound } from '../utils/audio';
+import { GameSoundControlsBar } from './GameSoundControlsBar';
+import { GameVisualStage, TrainVisualStage } from './GameVisualStage';
+import { FlexibleItemChallenge } from './FlexibleItemChallenge';
 
 interface GamePlayEnginesProps {
   game: ClassroomGame;
@@ -104,6 +107,16 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
   // Reveal picture state
   const [revealedTileIndices, setRevealedTileIndices] = useState<number[]>([]);
 
+  // Teacher sound pulse reaction & train interactive state
+  const isTrainGame =
+    game.id === 'game_true_false_train' ||
+    game.id === 'game_sentence_train' ||
+    game.title.includes('قطار');
+  const [pulseEffect, setPulseEffect] = useState<'applause' | 'loss' | null>(null);
+  const [trainAwaitingMove, setTrainAwaitingMove] = useState<boolean>(isTrainGame);
+  const [isTrainMoving, setIsTrainMoving] = useState<boolean>(false);
+  const [trainWrongShake, setTrainWrongShake] = useState<boolean>(false);
+
   const timersRef = useRef<number[]>([]);
   const registerTimer = (id: number) => {
     timersRef.current.push(id);
@@ -111,11 +124,20 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
   const clearAllTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
     timersRef.current = [];
+    sound.stopWheelSpin();
   };
 
   useEffect(() => {
     return () => clearAllTimers();
   }, []);
+
+  const triggerPulse = (kind: 'applause' | 'loss') => {
+    setPulseEffect(kind);
+    const t = window.setTimeout(() => {
+      setPulseEffect((cur) => (cur === kind ? null : cur));
+    }, 1100);
+    registerTimer(t);
+  };
 
   // Initialize / Reset per game or restartSeed
   useEffect(() => {
@@ -142,6 +164,10 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
     setRaceDiceRolling(false);
     setRaceQuestionVisible(false);
     setRevealedTileIndices([]);
+    setPulseEffect(null);
+    setTrainAwaitingMove(isTrainGame);
+    setIsTrainMoving(false);
+    setTrainWrongShake(false);
 
     if (game.engine === 'memory_match') {
       const deck: {
@@ -152,18 +178,19 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
         image?: string;
       }[] = [];
       items.slice(0, 8).forEach((it) => {
+        const labelText = it.displayWord?.trim() || it.prompt;
         deck.push({
           uid: `${it.id}_img`,
           pairId: it.id,
           kind: 'image',
-          text: it.prompt,
+          text: labelText,
           image: it.image,
         });
         deck.push({
           uid: `${it.id}_txt`,
           pairId: it.id,
           kind: 'text',
-          text: it.prompt,
+          text: labelText,
         });
       });
       setMemoryCards(shuffleArray(deck));
@@ -171,9 +198,9 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
       setLeftList([...items]);
       setRightList(shuffleArray(items));
     }
-  }, [game.id, game.engine, restartSeed, items.length]);
+  }, [game.id, game.engine, isTrainGame, restartSeed, items.length]);
 
-  // Setup per-round tiles for word_scramble & sequence_order
+  // Setup per-round tiles for word_scramble & sequence_order, and lock train at station start
   useEffect(() => {
     const current = items[roundIdx];
     if (!current) return;
@@ -181,9 +208,12 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
     setRoundStatus('idle');
     setPickedTileIds([]);
     setRevealedTileIndices([]);
+    setTrainAwaitingMove(isTrainGame);
+    setIsTrainMoving(false);
+    setTrainWrongShake(false);
 
     if (game.engine === 'word_scramble') {
-      const clean = stripTashkeel(current.prompt).replace(/\s+/g, '');
+      const clean = stripTashkeel(current.displayWord || current.prompt).replace(/\s+/g, '');
       const chars = Array.from(clean);
       let tiles = chars.map((ch, idx) => ({ id: `${current.id}_c_${idx}`, text: ch }));
       if (tiles.length > 1) {
@@ -191,14 +221,17 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
       }
       setShuffledTiles(tiles);
     } else if (game.engine === 'sequence_order') {
-      const wordsArr = current.options || [];
+      const wordsArr =
+        current.orderItems && current.orderItems.length > 0
+          ? current.orderItems
+          : current.options || [];
       let tiles = wordsArr.map((w, idx) => ({ id: `${current.id}_w_${idx}`, text: w }));
       if (tiles.length > 1) {
         tiles = shuffleArray(tiles);
       }
       setShuffledTiles(tiles);
     }
-  }, [roundIdx, game.engine, restartSeed, items]);
+  }, [roundIdx, game.engine, isTrainGame, restartSeed, items]);
 
   const finishGame = () => {
     sound.playVictory();
@@ -215,6 +248,19 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
     setRestartSeed((s) => s + 1);
   };
 
+  const handleMoveTrain = () => {
+    if (!trainAwaitingMove || isTrainMoving) return;
+    setIsTrainMoving(true);
+    setTrainWrongShake(false);
+    setRoundStatus('idle');
+    const t = window.setTimeout(() => {
+      setIsTrainMoving(false);
+      setTrainAwaitingMove(false);
+      sound.playSnap();
+    }, 950);
+    registerTimer(t);
+  };
+
   const advanceRound = (delayMs = 950) => {
     const t = window.setTimeout(() => {
       if (roundIdx + 1 >= items.length) {
@@ -224,6 +270,42 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
       }
     }, delayMs);
     registerTimer(t);
+  };
+
+  const handleFlexibleRoundSolved = () => {
+    setAttempts((a) => a + 1);
+    setRoundStatus('correct');
+    setTrainWrongShake(false);
+    setScore((s) => s + 1);
+    if (game.engine === 'reveal_picture') {
+      setRevealedTileIndices([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+    if (game.engine === 'board_race') {
+      const t = window.setTimeout(() => {
+        setRaceQuestionVisible(false);
+        if (roundIdx + 1 >= items.length) {
+          finishGame();
+        } else {
+          setRoundIdx((r) => r + 1);
+        }
+      }, 1050);
+      registerTimer(t);
+    } else {
+      advanceRound(1000);
+    }
+  };
+
+  const handleFlexibleRoundWrong = () => {
+    setAttempts((a) => a + 1);
+    if (isTrainGame) {
+      sound.playLoss();
+      setTrainWrongShake(true);
+      const shakeT = window.setTimeout(() => setTrainWrongShake(false), 650);
+      registerTimer(shakeT);
+    } else {
+      sound.playError();
+    }
+    setRoundStatus('wrong');
   };
 
   const currentItem = items[roundIdx];
@@ -293,15 +375,24 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
   // True/False handler
   const handlePickTrueFalse = (choice: boolean) => {
     if (!currentItem || roundStatus === 'correct') return;
+    if (isTrainGame && trainAwaitingMove) return;
     setAttempts((a) => a + 1);
     setSelectedIdx(choice ? 1 : 0);
     if (Boolean(currentItem.isCorrect) === choice) {
       sound.playSuccess();
       setRoundStatus('correct');
+      setTrainWrongShake(false);
       setScore((s) => s + 1);
       advanceRound(1100);
     } else {
-      sound.playError();
+      if (isTrainGame) {
+        sound.playLoss();
+        setTrainWrongShake(true);
+        const t = window.setTimeout(() => setTrainWrongShake(false), 650);
+        registerTimer(t);
+      } else {
+        sound.playError();
+      }
       setRoundStatus('wrong');
     }
   };
@@ -368,7 +459,7 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
   // Spin Wheel handler
   const handleSpinWheel = () => {
     if (isSpinning || items.length === 0) return;
-    sound.playClick();
+    sound.playWheelSpin(3200);
     setIsSpinning(true);
     setActiveWheelItemIdx(null);
     setSelectedIdx(null);
@@ -393,9 +484,10 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
 
     setWheelAngle(nextAngle);
     const t = window.setTimeout(() => {
+      sound.stopWheelSpin();
       setIsSpinning(false);
       setActiveWheelItemIdx(pick);
-      sound.playSnap();
+      sound.playSuccess();
     }, 3250);
     registerTimer(t);
   };
@@ -409,8 +501,10 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
 
     const targetArray =
       game.engine === 'word_scramble'
-        ? Array.from(stripTashkeel(currentItem.prompt).replace(/\s+/g, ''))
-        : currentItem.options || [];
+        ? Array.from(stripTashkeel(currentItem.displayWord || currentItem.prompt).replace(/\s+/g, ''))
+        : currentItem.orderItems && currentItem.orderItems.length > 0
+          ? currentItem.orderItems
+          : currentItem.options || [];
 
     if (nextPicked.length === targetArray.length) {
       setAttempts((a) => a + 1);
@@ -422,15 +516,23 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
       if (assembled === expected) {
         sound.playSuccess();
         setRoundStatus('correct');
+        setTrainWrongShake(false);
         setScore((s) => s + 1);
         advanceRound(1150);
       } else {
-        sound.playError();
+        if (isTrainGame) {
+          sound.playLoss();
+          setTrainWrongShake(true);
+          const shakeT = window.setTimeout(() => setTrainWrongShake(false), 650);
+          registerTimer(shakeT);
+        } else {
+          sound.playError();
+        }
         setRoundStatus('wrong');
         const t = window.setTimeout(() => {
           setPickedTileIds([]);
           setRoundStatus('idle');
-        }, 900);
+        }, 950);
         registerTimer(t);
       }
     }
@@ -477,7 +579,7 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
   // Roll dice for Board Race
   const handleRollDice = () => {
     if (raceDiceRolling || raceQuestionVisible) return;
-    sound.playTick();
+    sound.playDiceRoll();
     setRaceDiceRolling(true);
     setLastDiceFace(Math.floor(Math.random() * 6) + 1);
     const t = window.setTimeout(() => {
@@ -626,12 +728,24 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
           </div>
         ) : (
           <>
+            {/* Applause + Sad/Loss Sound Buttons Always Above Every Challenge */}
+            <GameSoundControlsBar onPulse={triggerPulse} />
+
             {/* 1. MCQ / FILL_BLANK / ODD_ONE_OUT */}
             {(game.engine === 'mcq' ||
               game.engine === 'fill_blank' ||
               game.engine === 'odd_one_out') &&
               currentItem && (
                 <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 sm:p-8 space-y-6">
+                  <GameVisualStage
+                    game={game}
+                    roundIdx={roundIdx}
+                    totalRounds={items.length}
+                    score={score}
+                    roundStatus={roundStatus}
+                    pulseEffect={pulseEffect}
+                  />
+
                   <div className="flex items-center justify-between text-xs font-black text-slate-500">
                     <span className="tabular-nums">
                       السؤال {roundIdx + 1} من {items.length}
@@ -647,131 +761,219 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex flex-col items-center text-center space-y-4">
-                    {currentItem.image && (
-                      <img
-                        src={currentItem.image}
-                        alt={currentItem.prompt}
-                        className="w-40 h-40 sm:w-48 sm:h-48 rounded-2xl object-cover border border-slate-200 shadow-xs bg-slate-50"
-                      />
-                    )}
-                    <h2 className="text-2xl sm:text-3xl font-black text-slate-900 leading-snug">
-                      {currentItem.prompt}
-                    </h2>
-                    {currentItem.subPrompt && roundStatus === 'idle' && (
-                      <p className="text-sm font-bold text-slate-500">{currentItem.subPrompt}</p>
-                    )}
-                  </div>
+                  {currentItem.customMode && currentItem.customMode !== 'default' ? (
+                    <FlexibleItemChallenge
+                      item={currentItem}
+                      mode={currentItem.customMode}
+                      onSolved={handleFlexibleRoundSolved}
+                      onWrong={handleFlexibleRoundWrong}
+                      accentColor={game.accentColor}
+                    />
+                  ) : (
+                    <>
+                      <div className="flex flex-col items-center text-center space-y-4">
+                        {currentItem.image && (
+                          <img
+                            src={currentItem.image}
+                            alt={currentItem.prompt}
+                            referrerPolicy="no-referrer"
+                            className="w-40 h-40 sm:w-48 sm:h-48 rounded-2xl object-cover border border-slate-200 shadow-xs bg-slate-50"
+                          />
+                        )}
+                        {currentItem.displayWord && (
+                          <div className="flex items-center justify-center gap-2">
+                            <span className="px-4 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-slate-900 font-black text-2xl">
+                              {currentItem.displayWord}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => sound.speakArabic(currentItem.displayWord || '')}
+                              className="w-9 h-9 rounded-xl bg-sky-100 hover:bg-sky-200 text-sky-900 flex items-center justify-center cursor-pointer"
+                              title="استمع للنطق"
+                            >
+                              <Volume2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                        <h2 className="text-2xl sm:text-3xl font-black text-slate-900 leading-snug">
+                          {currentItem.prompt}
+                        </h2>
+                        {currentItem.subPrompt && roundStatus === 'idle' && (
+                          <p className="text-sm font-bold text-slate-500">{currentItem.subPrompt}</p>
+                        )}
+                      </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-w-2xl mx-auto">
-                    {(currentItem.options || []).map((opt, idx) => {
-                      const isPicked = selectedIdx === idx;
-                      const isRight = (currentItem.correctIndex ?? 0) === idx;
-                      let cls =
-                        'border-slate-200 bg-slate-50 hover:border-slate-900 hover:bg-white text-slate-900';
-                      if (roundStatus !== 'idle') {
-                        if (roundStatus === 'correct' && isRight) {
-                          cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
-                        } else if (isPicked && !isRight) {
-                          cls = 'border-rose-500 bg-rose-50 text-rose-900';
-                        }
-                      }
-                      return (
-                        <button
-                          key={idx}
-                          type="button"
-                          onClick={() => handlePickOption(idx)}
-                          className={`min-h-[60px] px-5 py-4 rounded-2xl border-2 font-black text-lg sm:text-xl transition-all flex items-center justify-between gap-2 cursor-pointer active:scale-[0.98] ${cls}`}
-                        >
-                          <span>{opt}</span>
-                          {roundStatus === 'correct' && isRight && (
-                            <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0" />
-                          )}
-                          {roundStatus !== 'idle' && isPicked && !isRight && (
-                            <XCircle className="w-6 h-6 text-rose-600 shrink-0" />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-w-2xl mx-auto">
+                        {(currentItem.options || []).map((opt, idx) => {
+                          const isPicked = selectedIdx === idx;
+                          const isRight = (currentItem.correctIndex ?? 0) === idx;
+                          let cls =
+                            'border-slate-200 bg-slate-50 hover:border-slate-900 hover:bg-white text-slate-900';
+                          if (roundStatus !== 'idle') {
+                            if (roundStatus === 'correct' && isRight) {
+                              cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
+                            } else if (isPicked && !isRight) {
+                              cls = 'border-rose-500 bg-rose-50 text-rose-900';
+                            }
+                          }
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => handlePickOption(idx)}
+                              className={`min-h-[60px] px-5 py-4 rounded-2xl border-2 font-black text-lg sm:text-xl transition-all flex items-center justify-between gap-2 cursor-pointer active:scale-[0.98] ${cls}`}
+                            >
+                              <span>{opt}</span>
+                              {roundStatus === 'correct' && isRight && (
+                                <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0" />
+                              )}
+                              {roundStatus !== 'idle' && isPicked && !isRight && (
+                                <XCircle className="w-6 h-6 text-rose-600 shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                  {roundStatus === 'correct' && currentItem.subPrompt && (
-                    <div className="max-w-xl mx-auto rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-center text-emerald-900 font-black text-sm">
-                      {currentItem.subPrompt}
-                    </div>
+                      {roundStatus === 'correct' && currentItem.subPrompt && (
+                        <div className="max-w-xl mx-auto rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-center text-emerald-900 font-black text-sm">
+                          {currentItem.subPrompt}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}
 
-            {/* 2. TRUE / FALSE TRAIN */}
+            {/* 2. TRUE / FALSE (WITH INTERACTIVE STOP-AND-MOVE TRAIN) */}
             {game.engine === 'true_false' && currentItem && (
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 sm:p-8 space-y-6">
-                {/* Train track progress */}
-                <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200">
-                  <div className="flex items-center justify-between text-xs font-black text-slate-600 mb-2">
-                    <span>محطة البداية 🚉</span>
-                    <span className="tabular-nums">
-                      المحطة {roundIdx + 1} / {items.length}
-                    </span>
-                    <span>🏁 الوصول</span>
+                {isTrainGame ? (
+                  <TrainVisualStage
+                    totalStations={items.length}
+                    completedStations={roundIdx}
+                    isMoving={isTrainMoving}
+                    hasStayedFixedWrong={trainWrongShake || roundStatus === 'wrong'}
+                    awaitingMove={trainAwaitingMove}
+                    stationTitle={game.title}
+                    onMoveTrain={handleMoveTrain}
+                  />
+                ) : (
+                  <GameVisualStage
+                    game={game}
+                    roundIdx={roundIdx}
+                    totalRounds={items.length}
+                    score={score}
+                    roundStatus={roundStatus}
+                    pulseEffect={pulseEffect}
+                  />
+                )}
+
+                {isTrainGame && trainAwaitingMove ? (
+                  <div className="rounded-3xl bg-slate-50 border-2 border-dashed border-slate-300 p-8 text-center space-y-4">
+                    <div className="text-4xl">🚂</div>
+                    <h2 className="text-xl sm:text-2xl font-black text-slate-900">
+                      المحطة {roundIdx + 1} من {items.length} جاهزة!
+                    </h2>
+                    <p className="text-sm font-bold text-slate-600">
+                      اضغط زر «تحرك» ليتحرك القطار ويتوقف عند المحطة ويكشف السؤال للطلاب
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isTrainMoving}
+                      onClick={() => {
+                        sound.playTrainMove();
+                        handleMoveTrain();
+                      }}
+                      className="inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-base shadow-md active:scale-95 transition-all cursor-pointer disabled:opacity-60"
+                    >
+                      <span>🚂</span>
+                      <span>{isTrainMoving ? 'القطار يتحرك...' : 'تحرك الآن'}</span>
+                    </button>
                   </div>
-                  <div className="relative h-4 bg-slate-200 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-emerald-600 transition-all duration-500 rounded-full"
-                      style={{ width: `${((roundIdx + 1) / items.length) * 100}%` }}
-                    />
-                  </div>
-                </div>
+                ) : currentItem.customMode && currentItem.customMode !== 'default' ? (
+                  <FlexibleItemChallenge
+                    item={currentItem}
+                    mode={currentItem.customMode}
+                    onSolved={handleFlexibleRoundSolved}
+                    onWrong={handleFlexibleRoundWrong}
+                    accentColor={game.accentColor}
+                    trainWrongHint={isTrainGame}
+                  />
+                ) : (
+                  <>
+                    <div className="text-center space-y-4">
+                      {currentItem.image && (
+                        <img
+                          src={currentItem.image}
+                          alt={currentItem.prompt}
+                          referrerPolicy="no-referrer"
+                          className="w-40 h-40 mx-auto rounded-2xl object-cover border border-slate-200 shadow-xs"
+                        />
+                      )}
+                      {currentItem.displayWord && (
+                        <div className="flex items-center justify-center gap-2">
+                          <span className="px-4 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-slate-900 font-black text-2xl">
+                            {currentItem.displayWord}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => sound.speakArabic(currentItem.displayWord || '')}
+                            className="w-9 h-9 rounded-xl bg-sky-100 hover:bg-sky-200 text-sky-900 flex items-center justify-center cursor-pointer"
+                          >
+                            <Volume2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                      <h2 className="text-2xl sm:text-3xl font-black text-slate-900 leading-relaxed">
+                        {currentItem.prompt}
+                      </h2>
+                    </div>
 
-                <div className="text-center space-y-4">
-                  {currentItem.image && (
-                    <img
-                      src={currentItem.image}
-                      alt={currentItem.prompt}
-                      className="w-40 h-40 mx-auto rounded-2xl object-cover border border-slate-200 shadow-xs"
-                    />
-                  )}
-                  <h2 className="text-2xl sm:text-3xl font-black text-slate-900 leading-relaxed">
-                    {currentItem.prompt}
-                  </h2>
-                </div>
+                    <div className="grid grid-cols-2 gap-4 max-w-xl mx-auto">
+                      <button
+                        type="button"
+                        onClick={() => handlePickTrueFalse(true)}
+                        className={`py-5 rounded-2xl border-2 font-black text-xl sm:text-2xl flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95 ${
+                          roundStatus === 'correct' && currentItem.isCorrect
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : selectedIdx === 1 && roundStatus === 'wrong'
+                              ? 'bg-rose-100 border-rose-500 text-rose-900'
+                              : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-900'
+                        }`}
+                      >
+                        <CheckCircle2 className="w-7 h-7" />
+                        <span>صح</span>
+                      </button>
 
-                <div className="grid grid-cols-2 gap-4 max-w-xl mx-auto">
-                  <button
-                    type="button"
-                    onClick={() => handlePickTrueFalse(true)}
-                    className={`py-5 rounded-2xl border-2 font-black text-xl sm:text-2xl flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95 ${
-                      roundStatus === 'correct' && currentItem.isCorrect
-                        ? 'bg-emerald-600 border-emerald-600 text-white'
-                        : selectedIdx === 1 && roundStatus === 'wrong'
-                          ? 'bg-rose-100 border-rose-500 text-rose-900'
-                          : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-900'
-                    }`}
-                  >
-                    <CheckCircle2 className="w-7 h-7" />
-                    <span>صح</span>
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePickTrueFalse(false)}
+                        className={`py-5 rounded-2xl border-2 font-black text-xl sm:text-2xl flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95 ${
+                          roundStatus === 'correct' && !currentItem.isCorrect
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : selectedIdx === 0 && roundStatus === 'wrong'
+                              ? 'bg-rose-100 border-rose-500 text-rose-900'
+                              : 'bg-rose-50 hover:bg-rose-100 border-rose-300 text-rose-900'
+                        }`}
+                      >
+                        <XCircle className="w-7 h-7" />
+                        <span>خطأ</span>
+                      </button>
+                    </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handlePickTrueFalse(false)}
-                    className={`py-5 rounded-2xl border-2 font-black text-xl sm:text-2xl flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95 ${
-                      roundStatus === 'correct' && !currentItem.isCorrect
-                        ? 'bg-emerald-600 border-emerald-600 text-white'
-                        : selectedIdx === 0 && roundStatus === 'wrong'
-                          ? 'bg-rose-100 border-rose-500 text-rose-900'
-                          : 'bg-rose-50 hover:bg-rose-100 border-rose-300 text-rose-900'
-                    }`}
-                  >
-                    <XCircle className="w-7 h-7" />
-                    <span>خطأ</span>
-                  </button>
-                </div>
+                    {isTrainGame && roundStatus === 'wrong' && (
+                      <div className="max-w-xl mx-auto rounded-2xl bg-rose-50 border border-rose-300 px-4 py-3 text-center text-rose-900 font-black text-sm">
+                        إجابة خاطئة — القطار ثابت في مكانه ولن يتحرك حتى تجيب إجابة صحيحة!
+                      </div>
+                    )}
 
-                {roundStatus === 'correct' && currentItem.subPrompt && (
-                  <div className="max-w-xl mx-auto rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-center text-emerald-900 font-black text-sm">
-                    {currentItem.subPrompt}
-                  </div>
+                    {roundStatus === 'correct' && currentItem.subPrompt && (
+                      <div className="max-w-xl mx-auto rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-center text-emerald-900 font-black text-sm">
+                        {currentItem.subPrompt}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -779,6 +981,14 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
             {/* 3. MEMORY MATCH */}
             {game.engine === 'memory_match' && (
               <div className="space-y-4">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={matchedPairIds.length}
+                  totalRounds={Math.min(8, items.length)}
+                  score={matchedPairIds.length}
+                  roundStatus={matchedPairIds.length > 0 ? 'correct' : 'idle'}
+                  pulseEffect={pulseEffect}
+                />
                 <div className="flex items-center justify-between bg-white rounded-2xl border border-slate-200 px-4 py-3 text-xs sm:text-sm font-black text-slate-700">
                   <span>اقلب كل بطاقتين متطابقتين (الصورة + الكلمة)</span>
                   <span className="tabular-nums text-emerald-700">
@@ -830,6 +1040,14 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
             {/* 4. CONNECT PAIRS */}
             {game.engine === 'connect_pairs' && (
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5 sm:p-7 space-y-5">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={matchedConnectIds.length}
+                  totalRounds={items.length}
+                  score={matchedConnectIds.length}
+                  roundStatus={wrongConnectPair ? 'wrong' : matchedConnectIds.length > 0 ? 'correct' : 'idle'}
+                  pulseEffect={pulseEffect}
+                />
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <h2 className="text-lg sm:text-xl font-black text-slate-900">
                     اختر بطاقة من العمود الأيمن ثم صلها بما يطابقها في العمود الأيسر
@@ -867,7 +1085,11 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                                 : 'bg-slate-50 hover:bg-white border-slate-200 hover:border-slate-900 text-slate-900'
                           }`}
                         >
-                          <span>{it.prompt}</span>
+                          <span>
+                            {it.displayWord && it.displayWord.trim() !== it.prompt.trim()
+                              ? `${it.displayWord} — ${it.prompt}`
+                              : it.displayWord || it.prompt}
+                          </span>
                           {isMatched && (
                             <span
                               className="w-7 h-7 rounded-lg text-white text-xs flex items-center justify-center tabular-nums"
@@ -935,8 +1157,18 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
 
             {/* 5. SPIN WHEEL */}
             {game.engine === 'spin_wheel' && (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-center">
-                <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 flex flex-col items-center gap-5">
+              <div className="space-y-4">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={Object.keys(completedWheelIds).length}
+                  totalRounds={items.length}
+                  score={score}
+                  roundStatus={roundStatus}
+                  pulseEffect={pulseEffect}
+                  isSpinning={isSpinning}
+                />
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-center">
+                  <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 flex flex-col items-center gap-5">
                   <div className="relative w-72 h-72 sm:w-80 sm:h-80">
                     {/* Top Pointer */}
                     <div
@@ -1021,68 +1253,105 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                       return (
                         <div className="space-y-4 text-center">
                           <div className="text-xs font-black text-amber-700">
-                            الشريحة رقم {activeWheelItemIdx + 1} — {slice.prompt}
+                            الشريحة رقم {activeWheelItemIdx + 1} — {slice.displayWord || slice.prompt}
                           </div>
-                          {slice.image && (
-                            <img
-                              src={slice.image}
-                              alt={slice.prompt}
-                              className="w-32 h-32 mx-auto rounded-2xl object-cover border border-slate-200"
-                            />
-                          )}
-                          <h3 className="text-xl font-black text-slate-900">
-                            {slice.subPrompt || slice.prompt}
-                          </h3>
-                          {slice.options && slice.options.length > 0 ? (
-                            <div className="grid grid-cols-1 gap-2.5">
-                              {slice.options.map((opt, oIdx) => {
-                                const isPicked = selectedIdx === oIdx;
-                                const isRight = (slice.correctIndex ?? 0) === oIdx;
-                                let cls =
-                                  'border-slate-200 bg-slate-50 hover:border-slate-900 text-slate-900';
-                                if (roundStatus !== 'idle') {
-                                  if (roundStatus === 'correct' && isRight) {
-                                    cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
-                                  } else if (isPicked && !isRight) {
-                                    cls = 'border-rose-500 bg-rose-50 text-rose-900';
-                                  }
-                                }
-                                return (
-                                  <button
-                                    key={oIdx}
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedIdx(oIdx);
-                                      setAttempts((a) => a + 1);
-                                      if (isRight) {
-                                        sound.playSuccess();
-                                        setRoundStatus('correct');
-                                        setScore((s) => s + 1);
-                                        setCompletedWheelIds((prev) => ({ ...prev, [slice.id]: true }));
-                                      } else {
-                                        sound.playError();
-                                        setRoundStatus('wrong');
-                                      }
-                                    }}
-                                    className={`px-4 py-3 rounded-xl border-2 font-black text-base transition-all cursor-pointer ${cls}`}
-                                  >
-                                    {opt}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                sound.playSuccess();
+                          {slice.customMode && slice.customMode !== 'default' ? (
+                            <FlexibleItemChallenge
+                              item={slice}
+                              mode={slice.customMode}
+                              compact
+                              accentColor={slice.color || game.accentColor}
+                              onSolved={() => {
+                                setAttempts((a) => a + 1);
+                                setRoundStatus('correct');
                                 setScore((s) => s + 1);
                                 setCompletedWheelIds((prev) => ({ ...prev, [slice.id]: true }));
                               }}
-                              className="px-5 py-3 rounded-xl bg-emerald-600 text-white font-black text-sm cursor-pointer"
-                            >
-                              إتمام المهمة ⭐
-                            </button>
+                              onWrong={() => {
+                                setAttempts((a) => a + 1);
+                                sound.playError();
+                                setRoundStatus('wrong');
+                              }}
+                            />
+                          ) : (
+                            <>
+                              {slice.image && (
+                                <img
+                                  src={slice.image}
+                                  alt={slice.prompt}
+                                  referrerPolicy="no-referrer"
+                                  className="w-32 h-32 mx-auto rounded-2xl object-cover border border-slate-200"
+                                />
+                              )}
+                              {slice.displayWord && (
+                                <div className="flex items-center justify-center gap-2">
+                                  <span className="px-4 py-1.5 rounded-xl bg-amber-50 border border-amber-300 font-black text-xl text-slate-900">
+                                    {slice.displayWord}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => sound.speakArabic(slice.displayWord || '')}
+                                    className="w-8 h-8 rounded-lg bg-sky-100 text-sky-900 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Volume2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                              <h3 className="text-xl font-black text-slate-900">
+                                {slice.subPrompt || slice.prompt}
+                              </h3>
+                              {slice.options && slice.options.length > 0 ? (
+                                <div className="grid grid-cols-1 gap-2.5">
+                                  {slice.options.map((opt, oIdx) => {
+                                    const isPicked = selectedIdx === oIdx;
+                                    const isRight = (slice.correctIndex ?? 0) === oIdx;
+                                    let cls =
+                                      'border-slate-200 bg-slate-50 hover:border-slate-900 text-slate-900';
+                                    if (roundStatus !== 'idle') {
+                                      if (roundStatus === 'correct' && isRight) {
+                                        cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
+                                      } else if (isPicked && !isRight) {
+                                        cls = 'border-rose-500 bg-rose-50 text-rose-900';
+                                      }
+                                    }
+                                    return (
+                                      <button
+                                        key={oIdx}
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedIdx(oIdx);
+                                          setAttempts((a) => a + 1);
+                                          if (isRight) {
+                                            sound.playSuccess();
+                                            setRoundStatus('correct');
+                                            setScore((s) => s + 1);
+                                            setCompletedWheelIds((prev) => ({ ...prev, [slice.id]: true }));
+                                          } else {
+                                            sound.playError();
+                                            setRoundStatus('wrong');
+                                          }
+                                        }}
+                                        className={`px-4 py-3 rounded-xl border-2 font-black text-base transition-all cursor-pointer ${cls}`}
+                                      >
+                                        {opt}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    sound.playSuccess();
+                                    setScore((s) => s + 1);
+                                    setCompletedWheelIds((prev) => ({ ...prev, [slice.id]: true }));
+                                  }}
+                                  className="px-5 py-3 rounded-xl bg-emerald-600 text-white font-black text-sm cursor-pointer"
+                                >
+                                  إتمام المهمة ⭐
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       );
@@ -1090,11 +1359,20 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                   )}
                 </div>
               </div>
+              </div>
             )}
 
             {/* 6. CATEGORY SORT */}
             {game.engine === 'category_sort' && currentItem && (
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 sm:p-8 space-y-6">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={roundIdx}
+                  totalRounds={items.length}
+                  score={score}
+                  roundStatus={roundStatus}
+                  pulseEffect={pulseEffect}
+                />
                 <div className="flex items-center justify-between text-xs font-black text-slate-500">
                   <span className="tabular-nums">
                     البطاقة {roundIdx + 1} من {items.length}
@@ -1102,136 +1380,247 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                   <span>اختر السلة الصحيحة للبطاقة</span>
                 </div>
 
-                <div className="max-w-sm mx-auto bg-slate-50 border-2 border-slate-200 rounded-3xl p-6 text-center space-y-3">
-                  {currentItem.image && (
-                    <img
-                      src={currentItem.image}
-                      alt={currentItem.prompt}
-                      className="w-36 h-36 mx-auto rounded-2xl object-cover bg-white border border-slate-200"
-                    />
-                  )}
-                  <div className="text-3xl font-black text-slate-900">{currentItem.prompt}</div>
-                </div>
+                {currentItem.customMode && currentItem.customMode !== 'default' ? (
+                  <FlexibleItemChallenge
+                    item={currentItem}
+                    mode={currentItem.customMode}
+                    onSolved={handleFlexibleRoundSolved}
+                    onWrong={handleFlexibleRoundWrong}
+                    accentColor={game.accentColor}
+                  />
+                ) : (
+                  <>
+                    <div className="max-w-sm mx-auto bg-slate-50 border-2 border-slate-200 rounded-3xl p-6 text-center space-y-3">
+                      {currentItem.image && (
+                        <img
+                          src={currentItem.image}
+                          alt={currentItem.prompt}
+                          referrerPolicy="no-referrer"
+                          className="w-36 h-36 mx-auto rounded-2xl object-cover bg-white border border-slate-200"
+                        />
+                      )}
+                      {currentItem.displayWord && (
+                        <div className="flex items-center justify-center gap-2">
+                          <span className="px-3.5 py-1 rounded-xl bg-amber-50 border border-amber-300 font-black text-xl text-slate-900">
+                            {currentItem.displayWord}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => sound.speakArabic(currentItem.displayWord || '')}
+                            className="w-8 h-8 rounded-lg bg-sky-100 text-sky-900 flex items-center justify-center cursor-pointer"
+                          >
+                            <Volume2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                      <div className="text-3xl font-black text-slate-900">{currentItem.prompt}</div>
+                    </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-2xl mx-auto">
-                  {(game.categories && game.categories.length > 0
-                    ? game.categories
-                    : ['المجموعة الأولى', 'المجموعة الثانية']
-                  ).map((catName, idx) => {
-                    const isPicked = selectedIdx === idx;
-                    const isRight = (currentItem.correctIndex ?? 0) === idx;
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => handleSortBasket(idx)}
-                        className={`p-5 rounded-2xl border-2 font-black text-lg transition-all cursor-pointer active:scale-95 ${
-                          roundStatus === 'correct' && isRight
-                            ? 'bg-emerald-600 border-emerald-600 text-white'
-                            : roundStatus === 'wrong' && isPicked
-                              ? 'bg-rose-50 border-rose-500 text-rose-900'
-                              : 'bg-slate-900 hover:bg-slate-800 border-slate-900 text-amber-300'
-                        }`}
-                      >
-                        🧺 {catName}
-                      </button>
-                    );
-                  })}
-                </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-2xl mx-auto">
+                      {(game.categories && game.categories.length > 0
+                        ? game.categories
+                        : ['المجموعة الأولى', 'المجموعة الثانية']
+                      ).map((catName, idx) => {
+                        const isPicked = selectedIdx === idx;
+                        const isRight = (currentItem.correctIndex ?? 0) === idx;
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => handleSortBasket(idx)}
+                            className={`p-5 rounded-2xl border-2 font-black text-lg transition-all cursor-pointer active:scale-95 ${
+                              roundStatus === 'correct' && isRight
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : roundStatus === 'wrong' && isPicked
+                                  ? 'bg-rose-50 border-rose-500 text-rose-900'
+                                  : 'bg-slate-900 hover:bg-slate-800 border-slate-900 text-amber-300'
+                            }`}
+                          >
+                            🧺 {catName}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
-            {/* 7. WORD SCRAMBLE & SEQUENCE ORDER */}
+            {/* 7. WORD SCRAMBLE & SEQUENCE ORDER (Train or Blocks) */}
             {(game.engine === 'word_scramble' || game.engine === 'sequence_order') &&
               currentItem && (
                 <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 sm:p-8 space-y-6 text-center">
-                  <div className="text-xs font-black text-slate-500 tabular-nums">
-                    الجولة {roundIdx + 1} من {items.length}
-                  </div>
-
-                  {currentItem.image && (
-                    <img
-                      src={currentItem.image}
-                      alt={currentItem.prompt}
-                      className="w-36 h-36 mx-auto rounded-2xl object-cover border border-slate-200 bg-slate-50"
+                  {isTrainGame ? (
+                    <TrainVisualStage
+                      totalStations={items.length}
+                      completedStations={roundIdx}
+                      isMoving={isTrainMoving}
+                      hasStayedFixedWrong={trainWrongShake || roundStatus === 'wrong'}
+                      awaitingMove={trainAwaitingMove}
+                      stationTitle={game.title}
+                      onMoveTrain={handleMoveTrain}
+                    />
+                  ) : (
+                    <GameVisualStage
+                      game={game}
+                      roundIdx={roundIdx}
+                      totalRounds={items.length}
+                      score={score}
+                      roundStatus={roundStatus}
+                      pulseEffect={pulseEffect}
                     />
                   )}
 
-                  {game.engine === 'word_scramble' ? (
-                    <div className="space-y-1">
-                      <h2 className="text-xl font-black text-slate-900">
-                        رتّب الحروف لتكوين الكلمة الصحيحة
+                  {isTrainGame && trainAwaitingMove ? (
+                    <div className="rounded-3xl bg-slate-50 border-2 border-dashed border-slate-300 p-8 text-center space-y-4">
+                      <div className="text-4xl">🚂</div>
+                      <h2 className="text-xl sm:text-2xl font-black text-slate-900">
+                        المحطة {roundIdx + 1} من {items.length} جاهزة!
                       </h2>
-                      {currentItem.subPrompt && (
-                        <p className="text-sm font-bold text-slate-500">{currentItem.subPrompt}</p>
-                      )}
+                      <p className="text-sm font-bold text-slate-600">
+                        اضغط زر «تحرك» ليتحرك القطار ويتوقف عند المحطة ويكشف السؤال للطلاب
+                      </p>
+                      <button
+                        type="button"
+                        disabled={isTrainMoving}
+                        onClick={() => {
+                          sound.playTrainMove();
+                          handleMoveTrain();
+                        }}
+                        className="inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-base shadow-md active:scale-95 transition-all cursor-pointer disabled:opacity-60"
+                      >
+                        <span>🚂</span>
+                        <span>{isTrainMoving ? 'القطار يتحرك...' : 'تحرك الآن'}</span>
+                      </button>
                     </div>
+                  ) : currentItem.customMode && currentItem.customMode !== 'default' ? (
+                    <FlexibleItemChallenge
+                      item={currentItem}
+                      mode={currentItem.customMode}
+                      onSolved={handleFlexibleRoundSolved}
+                      onWrong={handleFlexibleRoundWrong}
+                      accentColor={game.accentColor}
+                      trainWrongHint={isTrainGame}
+                    />
                   ) : (
-                    <h2 className="text-xl sm:text-2xl font-black text-slate-900">
-                      {currentItem.prompt}
-                    </h2>
-                  )}
+                    <>
+                      <div className="text-xs font-black text-slate-500 tabular-nums">
+                        الجولة {roundIdx + 1} من {items.length}
+                      </div>
 
-                  {/* Target Answer Slots */}
-                  <div className="flex flex-wrap items-center justify-center gap-2.5 min-h-[68px] p-4 rounded-2xl bg-slate-50 border-2 border-dashed border-slate-300">
-                    {Array.from({
-                      length:
-                        game.engine === 'word_scramble'
-                          ? Array.from(stripTashkeel(currentItem.prompt).replace(/\s+/g, '')).length
-                          : (currentItem.options || []).length,
-                    }).map((_, slotIdx) => {
-                      const tileId = pickedTileIds[slotIdx];
-                      const tile = shuffledTiles.find((t) => t.id === tileId);
-                      return (
-                        <div
-                          key={slotIdx}
-                          className={`min-w-[54px] h-14 px-3 rounded-xl border-2 font-black text-xl flex items-center justify-center transition-all ${
-                            tile
-                              ? roundStatus === 'correct'
-                                ? 'bg-emerald-600 border-emerald-600 text-white'
-                                : roundStatus === 'wrong'
-                                  ? 'bg-rose-500 border-rose-500 text-white'
-                                  : 'bg-slate-900 border-slate-900 text-amber-300'
-                              : 'bg-white border-slate-300 text-slate-300'
-                          }`}
-                        >
-                          {tile ? tile.text : '؟'}
+                      {currentItem.image && (
+                        <img
+                          src={currentItem.image}
+                          alt={currentItem.prompt}
+                          referrerPolicy="no-referrer"
+                          className="w-36 h-36 mx-auto rounded-2xl object-cover border border-slate-200 bg-slate-50"
+                        />
+                      )}
+
+                      {currentItem.displayWord && game.engine !== 'word_scramble' && (
+                        <div className="flex items-center justify-center gap-2">
+                          <span className="px-4 py-1.5 rounded-xl bg-amber-50 border border-amber-300 font-black text-xl text-slate-900">
+                            {currentItem.displayWord}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => sound.speakArabic(currentItem.displayWord || '')}
+                            className="w-8 h-8 rounded-lg bg-sky-100 text-sky-900 flex items-center justify-center cursor-pointer"
+                          >
+                            <Volume2 className="w-4 h-4" />
+                          </button>
                         </div>
-                      );
-                    })}
-                  </div>
+                      )}
 
-                  {/* Clickable Shuffled Tiles */}
-                  <div className="flex flex-wrap items-center justify-center gap-3">
-                    {shuffledTiles.map((tile) => {
-                      const used = pickedTileIds.includes(tile.id);
-                      return (
+                      {game.engine === 'word_scramble' ? (
+                        <div className="space-y-1">
+                          <h2 className="text-xl font-black text-slate-900">
+                            رتّب الحروف لتكوين الكلمة الصحيحة
+                          </h2>
+                          {currentItem.subPrompt && (
+                            <p className="text-sm font-bold text-slate-500">{currentItem.subPrompt}</p>
+                          )}
+                        </div>
+                      ) : (
+                        <h2 className="text-xl sm:text-2xl font-black text-slate-900">
+                          {currentItem.prompt}
+                        </h2>
+                      )}
+
+                      {/* Target Answer Slots */}
+                      <div className="flex flex-wrap items-center justify-center gap-2.5 min-h-[68px] p-4 rounded-2xl bg-slate-50 border-2 border-dashed border-slate-300">
+                        {Array.from({
+                          length:
+                            game.engine === 'word_scramble'
+                              ? Array.from(
+                                  stripTashkeel(currentItem.displayWord || currentItem.prompt).replace(/\s+/g, '')
+                                ).length
+                              : (
+                                  currentItem.orderItems && currentItem.orderItems.length > 0
+                                    ? currentItem.orderItems
+                                    : currentItem.options || []
+                                ).length,
+                        }).map((_, slotIdx) => {
+                          const tileId = pickedTileIds[slotIdx];
+                          const tile = shuffledTiles.find((t) => t.id === tileId);
+                          return (
+                            <div
+                              key={slotIdx}
+                              className={`min-w-[54px] h-14 px-3 rounded-xl border-2 font-black text-xl flex items-center justify-center transition-all ${
+                                tile
+                                  ? roundStatus === 'correct'
+                                    ? 'bg-emerald-600 border-emerald-600 text-white'
+                                    : roundStatus === 'wrong'
+                                      ? 'bg-rose-500 border-rose-500 text-white'
+                                      : 'bg-slate-900 border-slate-900 text-amber-300'
+                                  : 'bg-white border-slate-300 text-slate-300'
+                              }`}
+                            >
+                              {tile ? tile.text : '؟'}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Clickable Shuffled Tiles */}
+                      <div className="flex flex-wrap items-center justify-center gap-3">
+                        {shuffledTiles.map((tile) => {
+                          const used = pickedTileIds.includes(tile.id);
+                          return (
+                            <button
+                              key={tile.id}
+                              type="button"
+                              disabled={used}
+                              onClick={() => handlePickOrderedTile(tile)}
+                              className={`min-w-[58px] h-14 px-4 rounded-2xl border-2 font-black text-xl transition-all cursor-pointer ${
+                                used
+                                  ? 'opacity-25 bg-slate-100 border-slate-200 cursor-default'
+                                  : 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-slate-900 shadow-xs active:scale-95'
+                              }`}
+                            >
+                              {tile.text}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {isTrainGame && roundStatus === 'wrong' && (
+                        <div className="max-w-xl mx-auto rounded-2xl bg-rose-50 border border-rose-300 px-4 py-3 text-center text-rose-900 font-black text-sm">
+                          ترتيب غير صحيح — القطار ثابت في مكانه حتى ترتب الجملة بشكل صحيح!
+                        </div>
+                      )}
+
+                      {pickedTileIds.length > 0 && roundStatus === 'idle' && (
                         <button
-                          key={tile.id}
                           type="button"
-                          disabled={used}
-                          onClick={() => handlePickOrderedTile(tile)}
-                          className={`min-w-[58px] h-14 px-4 rounded-2xl border-2 font-black text-xl transition-all cursor-pointer ${
-                            used
-                              ? 'opacity-25 bg-slate-100 border-slate-200 cursor-default'
-                              : 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-slate-900 shadow-xs active:scale-95'
-                          }`}
+                          onClick={() => setPickedTileIds((prev) => prev.slice(0, -1))}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs cursor-pointer"
                         >
-                          {tile.text}
+                          <Undo2 className="w-4 h-4" />
+                          <span>تراجع عن آخر اختيار</span>
                         </button>
-                      );
-                    })}
-                  </div>
-
-                  {pickedTileIds.length > 0 && roundStatus === 'idle' && (
-                    <button
-                      type="button"
-                      onClick={() => setPickedTileIds((prev) => prev.slice(0, -1))}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs cursor-pointer"
-                    >
-                      <Undo2 className="w-4 h-4" />
-                      <span>تراجع عن آخر اختيار</span>
-                    </button>
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -1239,6 +1628,14 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
             {/* 8. WHACK CORRECT */}
             {game.engine === 'whack_correct' && (
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 space-y-5">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={caughtIds.length}
+                  totalRounds={Math.max(1, items.filter((i) => i.isCorrect).length)}
+                  score={caughtIds.length}
+                  roundStatus={wrongWhackId ? 'wrong' : caughtIds.length > 0 ? 'correct' : 'idle'}
+                  pulseEffect={pulseEffect}
+                />
                 <div className="rounded-2xl bg-rose-50 border border-rose-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-base sm:text-lg font-black text-rose-950">
                     🎯 {game.categories?.[0] || game.description}
@@ -1272,6 +1669,11 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                             className="w-20 h-20 rounded-xl object-cover bg-white border border-slate-200"
                           />
                         )}
+                        {it.displayWord && (
+                          <span className="px-2.5 py-0.5 rounded-lg bg-amber-100 text-amber-950 font-black text-sm">
+                            {it.displayWord}
+                          </span>
+                        )}
                         <span className="text-lg font-black">{it.prompt}</span>
                         {isCaught && <CheckCircle2 className="w-5 h-5 text-emerald-600" />}
                       </button>
@@ -1284,6 +1686,14 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
             {/* 9. MYSTERY BOXES */}
             {game.engine === 'mystery_boxes' && (
               <div className="space-y-4">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={Object.keys(openedBoxes).length}
+                  totalRounds={items.length}
+                  score={Object.keys(openedBoxes).length}
+                  roundStatus={Object.keys(openedBoxes).length > 0 ? 'correct' : 'idle'}
+                  pulseEffect={pulseEffect}
+                />
                 <div className="bg-white rounded-2xl border border-slate-200 px-5 py-3.5 flex items-center justify-between text-sm font-black text-slate-800">
                   <span>اختر صندوقاً لفتحه والإجابة عن السؤال المخفي داخله</span>
                   <span className="tabular-nums text-emerald-700">
@@ -1299,7 +1709,7 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                         key={box.id}
                         type="button"
                         onClick={() => {
-                          sound.playClick();
+                          sound.playChestOpen();
                           setActiveBoxItem(box);
                           setSelectedIdx(null);
                           setRoundStatus('idle');
@@ -1323,6 +1733,14 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
             {/* 10. BOARD RACE */}
             {game.engine === 'board_race' && currentItem && (
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 space-y-6">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={roundIdx}
+                  totalRounds={items.length}
+                  score={score}
+                  roundStatus={roundStatus}
+                  pulseEffect={pulseEffect}
+                />
                 {/* Stepped Board Track */}
                 <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
                   {items.map((_, idx) => {
@@ -1364,14 +1782,37 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                       </span>
                     </button>
                   </div>
+                ) : currentItem.customMode && currentItem.customMode !== 'default' ? (
+                  <FlexibleItemChallenge
+                    item={currentItem}
+                    mode={currentItem.customMode}
+                    onSolved={handleFlexibleRoundSolved}
+                    onWrong={handleFlexibleRoundWrong}
+                    accentColor={game.accentColor}
+                  />
                 ) : (
                   <div className="space-y-4 text-center">
                     {currentItem.image && (
                       <img
                         src={currentItem.image}
                         alt={currentItem.prompt}
+                        referrerPolicy="no-referrer"
                         className="w-36 h-36 mx-auto rounded-2xl object-cover border border-slate-200"
                       />
+                    )}
+                    {currentItem.displayWord && (
+                      <div className="flex items-center justify-center gap-2">
+                        <span className="px-4 py-1.5 rounded-xl bg-amber-50 border border-amber-300 font-black text-xl text-slate-900">
+                          {currentItem.displayWord}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => sound.speakArabic(currentItem.displayWord || '')}
+                          className="w-8 h-8 rounded-lg bg-sky-100 text-sky-900 flex items-center justify-center cursor-pointer"
+                        >
+                          <Volume2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     )}
                     <h2 className="text-xl sm:text-2xl font-black text-slate-900">
                       {currentItem.prompt}
@@ -1409,6 +1850,15 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
             {/* 11. REVEAL PICTURE */}
             {game.engine === 'reveal_picture' && currentItem && (
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 space-y-6">
+                <GameVisualStage
+                  game={game}
+                  roundIdx={roundIdx}
+                  totalRounds={items.length}
+                  score={score}
+                  roundStatus={roundStatus}
+                  pulseEffect={pulseEffect}
+                  revealedCount={revealedTileIndices.length}
+                />
                 <div className="flex items-center justify-between text-xs font-black text-slate-500">
                   <span>الصورة {roundIdx + 1} من {items.length}</span>
                   <span>اضغط المربعات لكشف الصورة ثم اختر الكلمة</span>
@@ -1449,34 +1899,61 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
                   </div>
 
                   <div className="space-y-4">
-                    <h2 className="text-xl sm:text-2xl font-black text-slate-900">
-                      {currentItem.prompt}
-                    </h2>
-                    <div className="grid grid-cols-1 gap-2.5">
-                      {(currentItem.options || []).map((opt, idx) => {
-                        const isPicked = selectedIdx === idx;
-                        const isRight = (currentItem.correctIndex ?? 0) === idx;
-                        let cls =
-                          'border-slate-200 bg-slate-50 hover:border-slate-900 text-slate-900';
-                        if (roundStatus !== 'idle') {
-                          if (roundStatus === 'correct' && isRight) {
-                            cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
-                          } else if (isPicked && !isRight) {
-                            cls = 'border-rose-500 bg-rose-50 text-rose-900';
-                          }
-                        }
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => handlePickOption(idx)}
-                            className={`px-4 py-3.5 rounded-2xl border-2 font-black text-lg transition-all text-right cursor-pointer ${cls}`}
-                          >
-                            {opt}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    {currentItem.customMode && currentItem.customMode !== 'default' ? (
+                      <FlexibleItemChallenge
+                        item={{ ...currentItem, image: undefined }}
+                        mode={currentItem.customMode}
+                        compact
+                        onSolved={handleFlexibleRoundSolved}
+                        onWrong={handleFlexibleRoundWrong}
+                        accentColor={game.accentColor}
+                      />
+                    ) : (
+                      <>
+                        {currentItem.displayWord && (
+                          <div className="flex items-center gap-2">
+                            <span className="px-3.5 py-1 rounded-xl bg-amber-50 border border-amber-300 font-black text-lg text-slate-900">
+                              {currentItem.displayWord}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => sound.speakArabic(currentItem.displayWord || '')}
+                              className="w-8 h-8 rounded-lg bg-sky-100 text-sky-900 flex items-center justify-center cursor-pointer"
+                            >
+                              <Volume2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                        <h2 className="text-xl sm:text-2xl font-black text-slate-900">
+                          {currentItem.prompt}
+                        </h2>
+                        <div className="grid grid-cols-1 gap-2.5">
+                          {(currentItem.options || []).map((opt, idx) => {
+                            const isPicked = selectedIdx === idx;
+                            const isRight = (currentItem.correctIndex ?? 0) === idx;
+                            let cls =
+                              'border-slate-200 bg-slate-50 hover:border-slate-900 text-slate-900';
+                            if (roundStatus !== 'idle') {
+                              if (roundStatus === 'correct' && isRight) {
+                                cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
+                              } else if (isPicked && !isRight) {
+                                cls = 'border-rose-500 bg-rose-50 text-rose-900';
+                              }
+                            }
+                            return (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => handlePickOption(idx)}
+                                className={`px-4 py-3.5 rounded-2xl border-2 font-black text-lg transition-all text-right cursor-pointer ${cls}`}
+                              >
+                                {opt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1509,89 +1986,137 @@ export const GamePlayEngines: React.FC<GamePlayEnginesProps> = ({
               </button>
             </div>
 
-            {activeBoxItem.image && (
-              <img
-                src={activeBoxItem.image}
-                alt={activeBoxItem.prompt}
-                className="w-36 h-36 mx-auto rounded-2xl object-cover border border-slate-200"
-              />
-            )}
+            <GameSoundControlsBar compact onPulse={triggerPulse} />
 
-            <h3 className="text-xl font-black text-slate-900">{activeBoxItem.prompt}</h3>
-
-            {activeBoxItem.options && activeBoxItem.options.length > 0 ? (
-              <div className="grid grid-cols-1 gap-2.5">
-                {activeBoxItem.options.map((opt, idx) => {
-                  const isPicked = selectedIdx === idx;
-                  const isRight = (activeBoxItem.correctIndex ?? 0) === idx;
-                  let cls =
-                    'border-slate-200 bg-slate-50 hover:border-slate-900 text-slate-900';
-                  if (roundStatus !== 'idle') {
-                    if (roundStatus === 'correct' && isRight) {
-                      cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
-                    } else if (isPicked && !isRight) {
-                      cls = 'border-rose-500 bg-rose-50 text-rose-900';
-                    }
-                  }
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => {
-                        setSelectedIdx(idx);
-                        setAttempts((a) => a + 1);
-                        if (isRight) {
-                          sound.playSuccess();
-                          setRoundStatus('correct');
-                          setScore((s) => s + 1);
-                          const nextOpened = { ...openedBoxes, [activeBoxItem.id]: true };
-                          setOpenedBoxes(nextOpened);
-                          const t = window.setTimeout(() => {
-                            setActiveBoxItem(null);
-                            if (Object.keys(nextOpened).length >= items.length) {
-                              finishGame();
-                            }
-                          }, 850);
-                          registerTimer(t);
-                        } else {
-                          sound.playError();
-                          setRoundStatus('wrong');
-                        }
-                      }}
-                      className={`px-4 py-3 rounded-xl border-2 font-black text-base transition-all cursor-pointer ${cls}`}
-                    >
-                      {opt}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="flex justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => sound.speakArabic(activeBoxItem.prompt)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-sky-100 text-sky-900 font-black text-sm cursor-pointer"
-                >
-                  <Volume2 className="w-4 h-4" />
-                  <span>نطق</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    sound.playSuccess();
-                    setScore((s) => s + 1);
-                    const nextOpened = { ...openedBoxes, [activeBoxItem.id]: true };
-                    setOpenedBoxes(nextOpened);
+            {activeBoxItem.customMode && activeBoxItem.customMode !== 'default' ? (
+              <FlexibleItemChallenge
+                item={activeBoxItem}
+                mode={activeBoxItem.customMode}
+                compact
+                accentColor={activeBoxItem.color || game.accentColor}
+                onSolved={() => {
+                  setAttempts((a) => a + 1);
+                  setRoundStatus('correct');
+                  setScore((s) => s + 1);
+                  const nextOpened = { ...openedBoxes, [activeBoxItem.id]: true };
+                  setOpenedBoxes(nextOpened);
+                  const t = window.setTimeout(() => {
                     setActiveBoxItem(null);
                     if (Object.keys(nextOpened).length >= items.length) {
                       finishGame();
                     }
-                  }}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-black text-sm cursor-pointer"
-                >
-                  تم الحل ✓
-                </button>
-              </div>
+                  }, 850);
+                  registerTimer(t);
+                }}
+                onWrong={() => {
+                  setAttempts((a) => a + 1);
+                  sound.playError();
+                  setRoundStatus('wrong');
+                }}
+              />
+            ) : (
+              <>
+                {activeBoxItem.image && (
+                  <img
+                    src={activeBoxItem.image}
+                    alt={activeBoxItem.prompt}
+                    referrerPolicy="no-referrer"
+                    className="w-36 h-36 mx-auto rounded-2xl object-cover border border-slate-200"
+                  />
+                )}
+
+                {activeBoxItem.displayWord && (
+                  <div className="flex items-center justify-center gap-2">
+                    <span className="px-4 py-1.5 rounded-xl bg-amber-50 border border-amber-300 font-black text-xl text-slate-900">
+                      {activeBoxItem.displayWord}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => sound.speakArabic(activeBoxItem.displayWord || '')}
+                      className="w-8 h-8 rounded-lg bg-sky-100 text-sky-900 flex items-center justify-center cursor-pointer"
+                    >
+                      <Volume2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                <h3 className="text-xl font-black text-slate-900">{activeBoxItem.prompt}</h3>
+
+                {activeBoxItem.options && activeBoxItem.options.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-2.5">
+                    {activeBoxItem.options.map((opt, idx) => {
+                      const isPicked = selectedIdx === idx;
+                      const isRight = (activeBoxItem.correctIndex ?? 0) === idx;
+                      let cls =
+                        'border-slate-200 bg-slate-50 hover:border-slate-900 text-slate-900';
+                      if (roundStatus !== 'idle') {
+                        if (roundStatus === 'correct' && isRight) {
+                          cls = 'border-emerald-600 bg-emerald-50 text-emerald-900';
+                        } else if (isPicked && !isRight) {
+                          cls = 'border-rose-500 bg-rose-50 text-rose-900';
+                        }
+                      }
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            setSelectedIdx(idx);
+                            setAttempts((a) => a + 1);
+                            if (isRight) {
+                              sound.playSuccess();
+                              setRoundStatus('correct');
+                              setScore((s) => s + 1);
+                              const nextOpened = { ...openedBoxes, [activeBoxItem.id]: true };
+                              setOpenedBoxes(nextOpened);
+                              const t = window.setTimeout(() => {
+                                setActiveBoxItem(null);
+                                if (Object.keys(nextOpened).length >= items.length) {
+                                  finishGame();
+                                }
+                              }, 850);
+                              registerTimer(t);
+                            } else {
+                              sound.playError();
+                              setRoundStatus('wrong');
+                            }
+                          }}
+                          className={`px-4 py-3 rounded-xl border-2 font-black text-base transition-all cursor-pointer ${cls}`}
+                        >
+                          {opt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="flex justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => sound.speakArabic(activeBoxItem.displayWord || activeBoxItem.prompt)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-sky-100 text-sky-900 font-black text-sm cursor-pointer"
+                    >
+                      <Volume2 className="w-4 h-4" />
+                      <span>نطق</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playSuccess();
+                        setScore((s) => s + 1);
+                        const nextOpened = { ...openedBoxes, [activeBoxItem.id]: true };
+                        setOpenedBoxes(nextOpened);
+                        setActiveBoxItem(null);
+                        if (Object.keys(nextOpened).length >= items.length) {
+                          finishGame();
+                        }
+                      }}
+                      className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-black text-sm cursor-pointer"
+                    >
+                      تم الحل ✓
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

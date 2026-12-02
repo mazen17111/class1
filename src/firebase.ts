@@ -1,12 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import {
-  getAuth,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  User,
-} from 'firebase/auth';
+import { getAuth } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -42,45 +35,10 @@ import { compressDataUrlForGame, loadLocalClassroomGames } from './utils/gameSto
 import { getLocalMaterialFile } from './utils/materialsDb';
 import { getAllLocalPresentations } from './utils/presentationsDb';
 
-// Initialize Firebase App & Enterprise Named Firestore Database (direct access; deletions restricted to owner)
+// Initialize Firebase App & Enterprise Named Firestore Database (direct cross-device sync; manual-only deletion)
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
-
-export const OWNER_ADMIN_EMAIL = 'mazenmahrous31@gmail.com';
-
-export function isOwnerUser(user: User | null | undefined): boolean {
-  return Boolean(
-    user &&
-      user.email &&
-      user.email.toLowerCase() === OWNER_ADMIN_EMAIL &&
-      user.emailVerified === true
-  );
-}
-
-export function subscribeOwnerAuth(onData: (user: User | null) => void): () => void {
-  return onAuthStateChanged(auth, (user) => {
-    onData(isOwnerUser(user) ? user : null);
-  });
-}
-
-export async function signInOwnerWithGoogle(): Promise<User> {
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-  const result = await signInWithPopup(auth, provider);
-  if (!isOwnerUser(result.user)) {
-    const wrongEmail = result.user.email || 'حساب غير معروف';
-    await signOut(auth).catch(() => {});
-    throw new Error(
-      `الحذف مسموح فقط لحساب المالك (${OWNER_ADMIN_EMAIL}). تم تسجيل الدخول بحساب (${wrongEmail}).`
-    );
-  }
-  return result.user;
-}
-
-export async function signOutOwner(): Promise<void> {
-  await signOut(auth);
-}
 
 export enum OperationType {
   CREATE = 'create',
@@ -1263,12 +1221,10 @@ export async function savePresentationToFirestore(
       });
     }
 
-    // Remove stale trailing slides only when owner admin is signed in (deletions protected in rules)
-    if (isOwnerUser(auth.currentUser)) {
-      for (const d of existingSlidesSnap.docs) {
-        if (!keepKeys.has(d.id)) {
-          await deleteDoc(doc(db, 'presentations', id, 'slides', d.id));
-        }
+    // Remove stale trailing slides when deck shrinks
+    for (const d of existingSlidesSnap.docs) {
+      if (!keepKeys.has(d.id)) {
+        await deleteDoc(doc(db, 'presentations', id, 'slides', d.id));
       }
     }
   } catch (error) {
@@ -1455,6 +1411,19 @@ async function buildSanitizedGamePayload(
 
   const engine = VALID_GAME_ENGINES.includes(game.engine) ? game.engine : 'mcq';
 
+  const VALID_FLEXIBLE_MODES = [
+    'default',
+    'word',
+    'image',
+    'question_mcq',
+    'true_false',
+    'order_sequence',
+    'order_letters',
+    'all_combined',
+  ];
+
+  const VALID_CELL_MODES = ['word', 'image', 'mcq', 'true_false', 'order', 'all'];
+
   const safeItems = await Promise.all(
     (game.items || []).slice(0, 60).map(async (it, idx) => {
       const obj: Record<string, unknown> = {
@@ -1462,6 +1431,9 @@ async function buildSanitizedGamePayload(
         prompt: clampString(it.prompt, 300, 'سؤال'),
       };
       if (it.subPrompt !== undefined) obj.subPrompt = clampString(it.subPrompt, 300, '');
+      if (it.displayWord !== undefined && it.displayWord.trim()) {
+        obj.displayWord = clampString(it.displayWord, 200, '');
+      }
       if (it.image) {
         obj.image = it.image.startsWith('data:image/')
           ? await compressDataUrlForGame(it.image, maxDim, maxImgChars)
@@ -1474,6 +1446,12 @@ async function buildSanitizedGamePayload(
       }
       if (Array.isArray(it.options)) {
         obj.options = it.options.slice(0, 8).map((o) => clampString(o, 200, 'خيار'));
+      }
+      if (Array.isArray(it.orderItems) && it.orderItems.length > 0) {
+        obj.orderItems = it.orderItems.slice(0, 12).map((o) => clampString(o, 120, 'عنصر'));
+      }
+      if (it.customMode && VALID_FLEXIBLE_MODES.includes(it.customMode)) {
+        obj.customMode = it.customMode;
       }
       if (it.correctIndex !== undefined) {
         obj.correctIndex = Math.max(0, Math.min(10, Math.round(it.correctIndex)));
@@ -1499,7 +1477,7 @@ async function buildSanitizedGamePayload(
           label: clampString(cell.label, 80, String(idx + 1)),
           shape: cShape,
           color: clampString(cell.color, 20, '#2563EB'),
-          contentMode: ['word', 'image', 'mcq'].includes(cell.contentMode)
+          contentMode: VALID_CELL_MODES.includes(cell.contentMode)
             ? cell.contentMode
             : 'word',
           hideContentUntilClick: cell.hideContentUntilClick !== false,
@@ -1516,6 +1494,12 @@ async function buildSanitizedGamePayload(
         }
         if (cell.correctIndex !== undefined) {
           cellObj.correctIndex = Math.max(0, Math.min(5, Math.round(cell.correctIndex)));
+        }
+        if (cell.isCorrect !== undefined) {
+          cellObj.isCorrect = Boolean(cell.isCorrect);
+        }
+        if (Array.isArray(cell.orderItems) && cell.orderItems.length > 0) {
+          cellObj.orderItems = cell.orderItems.slice(0, 12).map((o) => clampString(o, 120, 'عنصر'));
         }
         return cellObj;
       })

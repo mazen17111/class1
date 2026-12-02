@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import {
   ArrowRight,
@@ -10,6 +10,7 @@ import {
   HelpCircle,
   Image as ImageIcon,
   Layers,
+  ListOrdered,
   Maximize2,
   Minimize2,
   Palette,
@@ -22,9 +23,7 @@ import {
   Trash2,
   Type,
   Upload,
-  Volume2,
   X,
-  XCircle,
 } from 'lucide-react';
 import {
   ClassroomGame,
@@ -41,6 +40,8 @@ import {
 import { compressGameImageFile, parseArabicOrEnglishInt } from '../utils/gameStorage';
 import { sound } from '../utils/audio';
 import { ShapeRenderer } from './ShapeRenderer';
+import { GameSoundControlsBar } from './GameSoundControlsBar';
+import { FlexibleItemChallenge } from './FlexibleItemChallenge';
 
 interface TraditionalShapeGameProps {
   game: ClassroomGame;
@@ -93,8 +94,37 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
 
   // Active play modal state
   const [playingCell, setPlayingCell] = useState<TraditionalShapeCell | null>(null);
-  const [selectedOptionIdx, setSelectedOptionIdx] = useState<number | null>(null);
   const [playFeedback, setPlayFeedback] = useState<'idle' | 'correct' | 'wrong'>('idle');
+  const [pulseEffect, setPulseEffect] = useState<'applause' | 'loss' | null>(null);
+  const [stageBoost, setStageBoost] = useState<boolean>(false);
+  const lastSyncedUpdatedAtRef = useRef<number>(game.updatedAtMs || 0);
+
+  const triggerPulse = (kind: 'applause' | 'loss') => {
+    setPulseEffect(kind);
+    window.setTimeout(() => {
+      setPulseEffect((cur) => (cur === kind ? null : cur));
+    }, 1100);
+  };
+
+  // Sync live updates saved from any other device in Firestore without disrupting active editing/playing
+  useEffect(() => {
+    const remoteTs = game.updatedAtMs || 0;
+    if (
+      remoteTs > lastSyncedUpdatedAtRef.current &&
+      !isSaving &&
+      !editingCell &&
+      !playingCell &&
+      game.traditionalConfig
+    ) {
+      lastSyncedUpdatedAtRef.current = remoteTs;
+      setSelectedShape(game.traditionalConfig.defaultShape);
+      setCountInput(String(game.traditionalConfig.shapeCount || 6));
+      setHasStartedBoard(Boolean(game.traditionalConfig.hasStartedBoard));
+      if (game.traditionalConfig.cells && game.traditionalConfig.cells.length > 0) {
+        setCells(game.traditionalConfig.cells);
+      }
+    }
+  }, [game.updatedAtMs, game.traditionalConfig, isSaving, editingCell, playingCell]);
 
   const parsedCount = useMemo(() => {
     const val = parseArabicOrEnglishInt(countInput);
@@ -123,6 +153,8 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
     flashText = 'تم الحفظ تلقائياً في المنصة'
   ) => {
     setIsSaving(true);
+    const nowMs = Date.now();
+    lastSyncedUpdatedAtRef.current = nowMs;
     const updatedGame: ClassroomGame = {
       ...game,
       traditionalConfig: {
@@ -131,7 +163,7 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
         hasStartedBoard: nextStarted,
         cells: nextCells,
       },
-      updatedAtMs: Date.now(),
+      updatedAtMs: nowMs,
     };
     try {
       await onSaveGame(updatedGame);
@@ -173,6 +205,11 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
           cell.options && cell.options.length > 0
             ? [...cell.options]
             : ['الإجابة الأولى', 'الإجابة الثانية', 'الإجابة الثالثة'],
+        orderItems:
+          cell.orderItems && cell.orderItems.length > 0
+            ? [...cell.orderItems]
+            : ['الكلمة ١', 'الكلمة ٢', 'الكلمة ٣'],
+        isCorrect: cell.isCorrect ?? true,
       });
       setShowWordGallery(false);
       setImageUploadError(null);
@@ -180,26 +217,36 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
     }
 
     setPlayingCell(cell);
-    setSelectedOptionIdx(null);
     setPlayFeedback('idle');
   };
 
   const handleSaveEditedCell = async () => {
     if (!editingCell) return;
     sound.playSnap();
+    const cleanedOrder = (editingCell.orderItems || [])
+      .map((o) => o.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    const cleanedOptions = (editingCell.options || [])
+      .map((o) => o.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+
     const cleanedCell: TraditionalShapeCell = {
       ...editingCell,
       label: editingCell.label.trim() || String(editingCell.index + 1),
       word: editingCell.word?.trim() || '',
       question: editingCell.question?.trim() || '',
-      options: (editingCell.options || [])
-        .map((o) => o.trim())
-        .filter(Boolean)
-        .slice(0, 6),
+      options: cleanedOptions,
+      orderItems: cleanedOrder,
+      isCorrect: editingCell.isCorrect ?? true,
     };
-    if (cleanedCell.contentMode === 'mcq' && (!cleanedCell.options || cleanedCell.options.length < 2)) {
+    if (cleanedCell.contentMode === 'mcq' && cleanedCell.options.length < 2) {
       cleanedCell.options = ['الخيار الأول', 'الخيار الثاني'];
       cleanedCell.correctIndex = 0;
+    }
+    if (cleanedCell.contentMode === 'order' && cleanedCell.orderItems.length < 2) {
+      cleanedCell.orderItems = ['العنصر ١', 'العنصر ٢'];
     }
     if (
       cleanedCell.correctIndex !== undefined &&
@@ -246,35 +293,25 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
     }
   };
 
-  const handlePlayAnswerOption = (idx: number) => {
+  const handleCellSolved = (closeOnReveal = false) => {
     if (!playingCell) return;
-    setSelectedOptionIdx(idx);
-    const correctIdx = playingCell.correctIndex ?? 0;
-    if (idx === correctIdx) {
-      sound.playSuccess();
-      setPlayFeedback('correct');
-      setSolvedIds((prev) => ({ ...prev, [playingCell.id]: true }));
-      try {
-        confetti({ particleCount: 55, spread: 60, origin: { y: 0.65 } });
-      } catch {
-        // ignore
-      }
-    } else {
-      sound.playError();
-      setPlayFeedback('wrong');
-    }
-  };
-
-  const handleMarkRevealComplete = () => {
-    if (!playingCell) return;
-    sound.playSuccess();
+    setPlayFeedback('correct');
+    triggerPulse('applause');
     setSolvedIds((prev) => ({ ...prev, [playingCell.id]: true }));
     try {
-      confetti({ particleCount: 40, spread: 50, origin: { y: 0.65 } });
+      confetti({ particleCount: 55, spread: 60, origin: { y: 0.65 } });
     } catch {
       // ignore
     }
-    setPlayingCell(null);
+    if (closeOnReveal) {
+      setPlayingCell(null);
+    }
+  };
+
+  const handleCellWrong = () => {
+    sound.playLoss();
+    triggerPulse('loss');
+    setPlayFeedback('wrong');
   };
 
   // Determine balanced grid columns based on cell count
@@ -455,6 +492,7 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
       {/* SETUP VIEW: Step 1 Pick Shape -> Step 2 Pick Exact Count */}
       {!hasStartedBoard ? (
         <div className="max-w-5xl mx-auto w-full px-4 py-6 sm:py-8 space-y-6">
+          <GameSoundControlsBar onPulse={triggerPulse} />
           {/* Step 1: Choose Geometric Shape */}
           <section className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5 sm:p-7">
             <div className="flex items-center justify-between flex-wrap gap-2 mb-5">
@@ -633,6 +671,125 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
       ) : (
         /* ACTIVE BOARD VIEW */
         <div className="flex-1 flex flex-col max-w-7xl mx-auto w-full px-4 py-5">
+          {/* Applause + Sad/Loss Sound Buttons Always Above Challenge */}
+          <GameSoundControlsBar onPulse={triggerPulse} />
+
+          {/* Rich Interactive Geometric Visual Stage */}
+          <div
+            className={`mb-5 rounded-3xl border p-4 sm:p-5 shadow-xs overflow-hidden transition-all ${
+              pulseEffect === 'applause' || stageBoost
+                ? 'bg-gradient-to-b from-emerald-50 to-white border-emerald-300'
+                : pulseEffect === 'loss'
+                  ? 'bg-gradient-to-b from-rose-50 to-white border-rose-300'
+                  : 'bg-gradient-to-b from-indigo-50/70 via-sky-50/50 to-amber-50/40 border-slate-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 shrink-0">
+                  <ShapeRenderer
+                    shape={selectedShape}
+                    color={cells[0]?.color || '#2563EB'}
+                    label={String(cells.length)}
+                  />
+                </div>
+                <div>
+                  <div className="text-sm sm:text-base font-black text-slate-900">
+                    عالم الأشكال التفاعلي ({SHAPE_OPTIONS.find((s) => s.id === selectedShape)?.label})
+                  </div>
+                  <div className="text-xs font-bold text-slate-600 tabular-nums">
+                    الأشكال المنجزة: {solvedCount} من {cells.length} · محفوظ دائماً في Firebase
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  sound.playSnap();
+                  setStageBoost(true);
+                  window.setTimeout(() => setStageBoost(false), 900);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 font-black text-xs sm:text-sm shadow-sm active:scale-95 transition-all cursor-pointer"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>✨ حرّك الأشكال</span>
+              </button>
+            </div>
+
+            {/* Illustrated Track Stage */}
+            <div
+              dir="ltr"
+              className="relative w-full h-32 sm:h-36 rounded-2xl border border-sky-200/80 overflow-hidden"
+              style={{ background: 'linear-gradient(to bottom, #E0F2FE, #FEF9C3)' }}
+            >
+              <svg
+                viewBox="0 0 800 140"
+                preserveAspectRatio="none"
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              >
+                <circle cx="725" cy="28" r="15" fill="#FBBF24" opacity="0.9" />
+                <g fill="#FFFFFF" opacity="0.82">
+                  <ellipse cx="140" cy="28" rx="26" ry="10" />
+                  <ellipse cx="430" cy="24" rx="32" ry="11" />
+                  <ellipse cx="620" cy="34" rx="22" ry="9" />
+                </g>
+                <path d="M0,108 Q180,72 380,106 T760,98 L800,96 L800,140 L0,140 Z" fill="#86EFAC" opacity="0.6" />
+                <rect x="0" y="114" width="800" height="26" fill="#4ADE80" opacity="0.7" />
+                <line
+                  x1="36"
+                  y1="118"
+                  x2="764"
+                  y2="118"
+                  stroke="#0284C7"
+                  strokeWidth="5"
+                  strokeDasharray="10 8"
+                  strokeLinecap="round"
+                  opacity="0.7"
+                />
+              </svg>
+
+              {/* Checkpoints */}
+              {cells.slice(0, 12).map((c, idx) => {
+                const totalShown = Math.min(12, Math.max(1, cells.length));
+                const stPct = ((idx + 1) / totalShown) * 84 + 6;
+                const done = Boolean(solvedIds[c.id]);
+                return (
+                  <div
+                    key={c.id}
+                    style={{ left: `${stPct}%`, transform: 'translateX(-50%)' }}
+                    className="absolute bottom-2.5 z-10"
+                  >
+                    <div
+                      className={`w-6 h-6 rounded-full border-2 text-[11px] font-black flex items-center justify-center tabular-nums shadow-xs ${
+                        done
+                          ? 'bg-emerald-600 border-white text-white scale-105'
+                          : 'bg-white border-slate-300 text-slate-600'
+                      }`}
+                    >
+                      {done ? '★' : idx + 1}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Moving Mascot Shape */}
+              <div
+                style={{
+                  left: `${Math.min(90, Math.max(8, (solvedCount / Math.max(1, cells.length)) * 82 + 8))}%`,
+                  transform: `translateX(-50%) ${stageBoost || pulseEffect === 'applause' ? 'translateY(-10px) scale(1.08)' : ''}`,
+                }}
+                className="absolute bottom-7 z-20 transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] w-16 h-16"
+              >
+                <ShapeRenderer
+                  shape={selectedShape}
+                  color={cells[Math.min(solvedCount, Math.max(0, cells.length - 1))]?.color || '#2563EB'}
+                  label={`${solvedCount}/${cells.length}`}
+                />
+              </div>
+            </div>
+          </div>
+
           {/* Quick Mode Callout */}
           <div className="mb-5 rounded-2xl bg-white border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
             <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-slate-700">
@@ -677,18 +834,20 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                 !cell.hideContentUntilClick || isEditMode;
               const faceLabel = cell.hideContentUntilClick
                 ? cell.label
-                : cell.contentMode === 'word'
-                  ? cell.word || cell.label
-                  : cell.contentMode === 'mcq'
-                    ? cell.question || cell.label
-                    : cell.word || cell.label;
+                : cell.word || cell.question || cell.label;
               const subBadgeText =
                 isEditMode
                   ? cell.contentMode === 'mcq'
                     ? 'سؤال باختيارات'
                     : cell.contentMode === 'image'
                       ? 'صورة'
-                      : 'كلمة'
+                      : cell.contentMode === 'true_false'
+                        ? 'صح أم خطأ'
+                        : cell.contentMode === 'order'
+                          ? 'ترتيب'
+                          : cell.contentMode === 'all'
+                            ? 'الكل معاً'
+                            : 'كلمة'
                   : undefined;
 
               return (
@@ -724,6 +883,11 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                             cell.options && cell.options.length > 0
                               ? [...cell.options]
                               : ['الإجابة الأولى', 'الإجابة الثانية', 'الإجابة الثالثة'],
+                          orderItems:
+                            cell.orderItems && cell.orderItems.length > 0
+                              ? [...cell.orderItems]
+                              : ['الكلمة ١', 'الكلمة ٢', 'الكلمة ٣'],
+                          isCorrect: cell.isCorrect ?? true,
                         });
                       }}
                       title="تعديل هذا الشكل"
@@ -895,17 +1059,20 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                 </div>
               </div>
 
-              {/* 3. Content Type Tabs: Word | Image | MCQ */}
+              {/* 3. Content Type Tabs: Word | Image | MCQ | True/False | Order | All */}
               <div>
                 <span className="block text-xs font-black text-slate-800 mb-2">
                   ماذا يوجد داخل الشكل عند الضغط عليه؟
                 </span>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {(
                     [
                       { id: 'word', label: 'كلمة / عبارة', icon: Type },
                       { id: 'image', label: 'صورة', icon: ImageIcon },
                       { id: 'mcq', label: 'سؤال باختيارات', icon: HelpCircle },
+                      { id: 'true_false', label: 'صح أم خطأ', icon: CheckCircle2 },
+                      { id: 'order', label: 'ترتيب كلمات / حروف', icon: ListOrdered },
+                      { id: 'all', label: 'الكل معاً', icon: Sparkles },
                     ] as { id: TraditionalCellMode; label: string; icon: React.ComponentType<{ className?: string }> }[]
                   ).map((tab) => {
                     const Icon = tab.icon;
@@ -918,13 +1085,13 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                           sound.playClick();
                           setEditingCell({ ...editingCell, contentMode: tab.id });
                         }}
-                        className={`py-2.5 px-3 rounded-xl border-2 text-xs sm:text-sm font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        className={`py-2.5 px-3 rounded-xl border-2 text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                           active
                             ? 'border-slate-900 bg-slate-900 text-white shadow-xs'
                             : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
                         }`}
                       >
-                        <Icon className="w-4 h-4" />
+                        <Icon className="w-4 h-4 shrink-0" />
                         <span>{tab.label}</span>
                       </button>
                     );
@@ -932,11 +1099,16 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                 </div>
               </div>
 
-              {/* Content Fields by Mode */}
-              {editingCell.contentMode === 'word' && (
+              {/* Word Input (Always shown for word, order, true_false, all — and optional in image/mcq via the field below) */}
+              {(editingCell.contentMode === 'word' ||
+                editingCell.contentMode === 'order' ||
+                editingCell.contentMode === 'true_false' ||
+                editingCell.contentMode === 'all') && (
                 <div className="space-y-3 rounded-2xl border border-slate-200 p-4 bg-white">
                   <label className="block text-xs font-black text-slate-700">
-                    الكلمة أو العبارة المطلوبة
+                    {editingCell.contentMode === 'all'
+                      ? 'الكلمة البارزة (مع نطق صوتي)'
+                      : 'الكلمة أو العبارة المطلوبة'}
                   </label>
                   <input
                     type="text"
@@ -944,7 +1116,7 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                     onChange={(e) =>
                       setEditingCell({ ...editingCell, word: e.target.value })
                     }
-                    placeholder="اكتب الكلمة هنا (مثال: تُفَّاحَةٌ أو أسد)"
+                    placeholder="اكتب الكلمة هنا (مثال: تُفَّاحَةٌ أو جملة للتدريب)"
                     className="w-full px-4 py-3 rounded-xl border border-slate-300 text-base font-black text-slate-900 focus:outline-none focus:border-slate-900"
                   />
                   <button
@@ -965,14 +1137,14 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                 </div>
               )}
 
-              {/* Image Picker / Uploader (Available in 'image' mode AND optionally in 'mcq' mode) */}
-              {(editingCell.contentMode === 'image' || editingCell.contentMode === 'mcq') && (
+              {/* Image Picker / Uploader (Available in 'image', 'mcq', 'true_false', 'order', 'all') */}
+              {editingCell.contentMode !== 'word' && (
                 <div className="space-y-3 rounded-2xl border border-slate-200 p-4 bg-white">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <span className="text-xs font-black text-slate-800">
-                      {editingCell.contentMode === 'mcq'
-                        ? 'صورة مرفقة بالسؤال (اختياري)'
-                        : 'صورة الشكل'}
+                      {editingCell.contentMode === 'image'
+                        ? 'صورة الشكل'
+                        : 'صورة مرفقة داخل الشكل (اختياري)'}
                     </span>
                     {editingCell.image && (
                       <button
@@ -1099,12 +1271,12 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                 </div>
               )}
 
-              {/* MCQ Fields */}
-              {editingCell.contentMode === 'mcq' && (
-                <div className="space-y-3 rounded-2xl border border-slate-200 p-4 bg-white">
+              {/* True / False Fields */}
+              {(editingCell.contentMode === 'true_false' || editingCell.contentMode === 'all') && (
+                <div className="space-y-3 rounded-2xl border border-emerald-200 p-4 bg-emerald-50/40">
                   <div>
                     <label className="block text-xs font-black text-slate-700 mb-1.5">
-                      نص السؤال
+                      عبارة صح أم خطأ / سؤال للمراجعة (اختياري)
                     </label>
                     <input
                       type="text"
@@ -1112,15 +1284,138 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
                       onChange={(e) =>
                         setEditingCell({ ...editingCell, question: e.target.value })
                       }
-                      placeholder="مثال: ما الحرف الأول في كلمة تفاحة؟"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-black text-slate-900 focus:outline-none focus:border-slate-900"
+                      placeholder="مثال: كلمة تفاحة تبدأ بحرف التاء"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-black text-slate-900"
                     />
                   </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-black text-slate-700">الإجابة الصحيحة:</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCell({ ...editingCell, isCorrect: true })}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer ${
+                        editingCell.isCorrect !== false
+                          ? 'bg-emerald-600 border-emerald-600 text-white'
+                          : 'bg-white border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      العبارة صحيحة (صح ✓)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCell({ ...editingCell, isCorrect: false })}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer ${
+                        editingCell.isCorrect === false
+                          ? 'bg-rose-600 border-rose-600 text-white'
+                          : 'bg-white border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      العبارة خاطئة (خطأ ✗)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Ordering Fields ('order' or 'all') */}
+              {(editingCell.contentMode === 'order' || editingCell.contentMode === 'all') && (
+                <div className="space-y-3 rounded-2xl border border-purple-200 p-4 bg-purple-50/40">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <span className="text-xs font-black text-purple-950">
+                      عناصر الترتيب بالترتيب الصحيح (ستظهر مبعثرة للطالب):
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {(editingCell.word || editingCell.question) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const src = (editingCell.word || editingCell.question || '').trim();
+                            const wordsSplit = src.split(/\s+/).filter(Boolean);
+                            const result =
+                              wordsSplit.length >= 2
+                                ? wordsSplit
+                                : Array.from(src.replace(/[\u064B-\u065F\u0670\s]/g, ''));
+                            if (result.length >= 2) {
+                              setEditingCell({ ...editingCell, orderItems: result.slice(0, 12) });
+                            }
+                          }}
+                          className="text-xs font-black text-purple-700 hover:text-purple-950 underline cursor-pointer"
+                        >
+                          تقسيم تلقائي من الكلمة
+                        </button>
+                      )}
+                      {(editingCell.orderItems?.length || 0) < 12 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = [...(editingCell.orderItems || [])];
+                            next.push(`عنصر ${next.length + 1}`);
+                            setEditingCell({ ...editingCell, orderItems: next });
+                          }}
+                          className="text-xs font-black text-purple-700 hover:text-purple-950 cursor-pointer"
+                        >
+                          + إضافة عنصر
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {(editingCell.orderItems || []).map((ord, oIdx) => (
+                      <div key={oIdx} className="flex items-center gap-1.5">
+                        <span className="w-6 h-6 rounded-md bg-purple-700 text-white text-[11px] font-black flex items-center justify-center shrink-0 tabular-nums">
+                          {oIdx + 1}
+                        </span>
+                        <input
+                          type="text"
+                          value={ord}
+                          onChange={(e) => {
+                            const next = [...(editingCell.orderItems || [])];
+                            next[oIdx] = e.target.value;
+                            setEditingCell({ ...editingCell, orderItems: next });
+                          }}
+                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-black text-slate-900"
+                        />
+                        {(editingCell.orderItems?.length || 0) > 2 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = (editingCell.orderItems || []).filter((_, i) => i !== oIdx);
+                              setEditingCell({ ...editingCell, orderItems: next });
+                            }}
+                            className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* MCQ Fields ('mcq' or 'all') */}
+              {(editingCell.contentMode === 'mcq' || editingCell.contentMode === 'all') && (
+                <div className="space-y-3 rounded-2xl border border-slate-200 p-4 bg-white">
+                  {editingCell.contentMode !== 'all' && (
+                    <div>
+                      <label className="block text-xs font-black text-slate-700 mb-1.5">
+                        نص السؤال
+                      </label>
+                      <input
+                        type="text"
+                        value={editingCell.question || ''}
+                        onChange={(e) =>
+                          setEditingCell({ ...editingCell, question: e.target.value })
+                        }
+                        placeholder="مثال: ما الحرف الأول في كلمة تفاحة؟"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-black text-slate-900 focus:outline-none focus:border-slate-900"
+                      />
+                    </div>
+                  )}
 
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-black text-slate-700">
-                        الاختيارات (اضغط علامة ✓ لتحديد الإجابة الصحيحة)
+                        الاختيارات (اضغط علامة ✓ لتحديد الإجابة الصحيحة — اختياري في وضع الكل)
                       </span>
                       {(editingCell.options?.length || 0) < 6 && (
                         <button
@@ -1219,18 +1514,18 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
         </div>
       )}
 
-      {/* PLAY MODE POPUP MODAL (Word / Image / MCQ Challenge) */}
+      {/* PLAY MODE POPUP MODAL (Word / Image / MCQ / TrueFalse / Order / All Combined) */}
       {playingCell && (
         <div
-          className="fixed inset-0 z-[10000] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-[10000] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setPlayingCell(null)}
         >
           <div
-            className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-xl overflow-hidden"
+            className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-xl max-h-[92vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div
-              className="px-6 py-4 flex items-center justify-between text-white"
+              className="px-6 py-4 flex items-center justify-between text-white shrink-0"
               style={{ backgroundColor: playingCell.color }}
             >
               <span className="text-base sm:text-lg font-black">
@@ -1245,92 +1540,55 @@ export const TraditionalShapeGame: React.FC<TraditionalShapeGameProps> = ({
               </button>
             </div>
 
-            <div className="p-6 text-center space-y-5">
-              {playingCell.image && (
-                <img
-                  src={playingCell.image}
-                  alt={playingCell.word || playingCell.label}
-                  className="w-44 h-44 mx-auto rounded-2xl object-cover border-2 border-slate-200 shadow-sm bg-slate-50"
-                />
+            <div className="p-6 text-center space-y-5 overflow-y-auto">
+              <GameSoundControlsBar compact onPulse={triggerPulse} />
+
+              <FlexibleItemChallenge
+                item={{
+                  id: playingCell.id,
+                  displayWord: playingCell.word,
+                  prompt:
+                    playingCell.question ||
+                    playingCell.word ||
+                    (playingCell.contentMode === 'order' ? 'رتّب العناصر التالية:' : ''),
+                  image: playingCell.image,
+                  options: playingCell.options,
+                  correctIndex: playingCell.correctIndex,
+                  isCorrect: playingCell.isCorrect,
+                  orderItems: playingCell.orderItems,
+                }}
+                mode={
+                  playingCell.contentMode === 'mcq'
+                    ? 'question_mcq'
+                    : playingCell.contentMode === 'true_false'
+                      ? 'true_false'
+                      : playingCell.contentMode === 'order'
+                        ? 'order_sequence'
+                        : playingCell.contentMode === 'all'
+                          ? 'all_combined'
+                          : playingCell.contentMode === 'image'
+                            ? 'image'
+                            : 'word'
+                }
+                compact
+                accentColor={playingCell.color}
+                onSolved={() =>
+                  handleCellSolved(
+                    playingCell.contentMode === 'word' || playingCell.contentMode === 'image'
+                  )
+                }
+                onWrong={handleCellWrong}
+              />
+
+              {playFeedback === 'correct' && (
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-emerald-800 font-black text-sm">
+                  أحسنت! تم إنجاز البطاقة وتحصيل نجمة 🌟
+                </div>
               )}
-
-              {playingCell.contentMode === 'mcq' ? (
-                <>
-                  <h3 className="text-xl sm:text-2xl font-black text-slate-900 leading-snug">
-                    {playingCell.question || 'اختر الإجابة الصحيحة:'}
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-right">
-                    {(playingCell.options || []).map((opt, idx) => {
-                      const isPicked = selectedOptionIdx === idx;
-                      const isRight = (playingCell.correctIndex ?? 0) === idx;
-                      let btnStyle =
-                        'border-slate-200 bg-slate-50 hover:border-slate-900 hover:bg-white text-slate-900';
-                      if (playFeedback !== 'idle') {
-                        if (isRight) {
-                          btnStyle = 'border-emerald-600 bg-emerald-50 text-emerald-900';
-                        } else if (isPicked) {
-                          btnStyle = 'border-rose-500 bg-rose-50 text-rose-900';
-                        }
-                      }
-                      return (
-                        <button
-                          key={idx}
-                          type="button"
-                          onClick={() => handlePlayAnswerOption(idx)}
-                          className={`px-4 py-3.5 rounded-2xl border-2 font-black text-base transition-all flex items-center justify-between gap-2 cursor-pointer ${btnStyle}`}
-                        >
-                          <span>{opt}</span>
-                          {playFeedback !== 'idle' && isRight && (
-                            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                          )}
-                          {playFeedback !== 'idle' && isPicked && !isRight && (
-                            <XCircle className="w-5 h-5 text-rose-600 shrink-0" />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {playFeedback === 'correct' && (
-                    <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-emerald-800 font-black text-sm">
-                      أحسنت! إجابة صحيحة 🌟
-                    </div>
-                  )}
-                  {playFeedback === 'wrong' && (
-                    <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-rose-800 font-black text-sm">
-                      حاول مرة أخرى! يمكنك اختيار إجابة أخرى.
-                    </div>
-                  )}
-                </>
-              ) : (
-                <>
-                  {playingCell.word && (
-                    <div className="text-3xl sm:text-4xl font-black text-slate-900 py-2">
-                      {playingCell.word}
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-                    {playingCell.word && (
-                      <button
-                        type="button"
-                        onClick={() => sound.speakArabic(playingCell.word || '')}
-                        className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-sky-100 hover:bg-sky-200 text-sky-900 font-black text-sm cursor-pointer"
-                      >
-                        <Volume2 className="w-4 h-4" />
-                        <span>استمع للنطق</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleMarkRevealComplete}
-                      className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm shadow-sm cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>إتمام وتحصيل نجمة ⭐</span>
-                    </button>
-                  </div>
-                </>
+              {playFeedback === 'wrong' && (
+                <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-rose-800 font-black text-sm">
+                  حاول مرة أخرى! يمكنك اختيار إجابة أخرى.
+                </div>
               )}
             </div>
           </div>

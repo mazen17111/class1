@@ -1,6 +1,5 @@
 import React, { useRef } from 'react';
-import { Volume2, VolumeX, ImagePlus, RotateCcw, Cloud, Lock, ShieldCheck } from 'lucide-react';
-import { User } from 'firebase/auth';
+import { Volume2, VolumeX, ImagePlus, RotateCcw, Cloud } from 'lucide-react';
 import { sound } from '../utils/audio';
 import { AppStage, Student, ArabicLetter, BrandSettings } from '../types';
 
@@ -16,8 +15,6 @@ interface NavbarProps {
   brandSettings: BrandSettings;
   isAdminControlOpen?: boolean;
   onOpenAdminControl?: () => void;
-  ownerUser?: User | null;
-  onOpenOwnerAuth?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -32,8 +29,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   brandSettings,
   isAdminControlOpen = false,
   onOpenAdminControl,
-  ownerUser = null,
-  onOpenOwnerAuth,
 }) => {
   const clickCountRef = useRef(0);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -132,37 +127,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             <Cloud className="w-4 h-4 text-emerald-600" />
             <span>Firebase متصل</span>
           </button>
-
-          {/* Owner Delete-Protection Lock Button */}
-          {onOpenOwnerAuth && (
-            <button
-              id="btn-owner-lock-status"
-              type="button"
-              onClick={() => {
-                sound.playClick();
-                onOpenOwnerAuth();
-              }}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
-                ownerUser
-                  ? 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-amber-900'
-                  : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700'
-              }`}
-              title={
-                ownerUser
-                  ? `وضع المالك مُفعّل (${ownerUser.email}) · اضغط للقفل`
-                  : 'الحذف محمي ومقتصر على المالك فقط'
-              }
-            >
-              {ownerUser ? (
-                <ShieldCheck className="w-4 h-4 text-amber-600" />
-              ) : (
-                <Lock className="w-4 h-4 text-slate-500" />
-              )}
-              <span className="hidden md:inline">
-                {ownerUser ? 'المالك (مفتوح)' : 'الحذف محمي'}
-              </span>
-            </button>
-          )}
 
           {/* Sound toggle */}
           <button

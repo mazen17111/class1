@@ -237,18 +237,26 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
         }
         const local = await getLocalPresentationById(p.id);
         if (!active) return;
-        if (local && local.slides.length > 0) {
+        const localIsCurrent =
+          local &&
+          local.slides.length === p.slideCount &&
+          (local.updatedAtMs || 0) >= (p.updatedAtMs || 0);
+        if (localIsCurrent) {
           setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: local.slides }));
         } else {
           try {
-            const remoteSlides = await fetchPresentationSlidesFromFirestore(p.id);
+            const remoteSlides = await fetchPresentationSlidesFromFirestore(p.id, p.slideCount);
             if (!active) return;
             if (remoteSlides.length > 0) {
               setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: remoteSlides }));
               await saveLocalPresentation({ ...p, slides: remoteSlides });
+            } else if (local && local.slides.length > 0) {
+              setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: local.slides }));
             }
           } catch {
-            // ignore
+            if (local && local.slides.length > 0 && active) {
+              setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: local.slides }));
+            }
           }
         }
       }
@@ -338,12 +346,17 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
       }
 
       const cached = hydratedSlidesMap[deck.id] || deck.slides;
-      if (cached && cached.length > 0) {
+      if (cached && cached.length === deck.slideCount && cached.length > 0) {
         return normalizeDeckWithTheme(deck, cached);
       }
 
       const local = await getLocalPresentationById(deck.id);
-      if (local && local.slides && local.slides.length > 0) {
+      const localIsFresh =
+        local &&
+        local.slides &&
+        local.slides.length === deck.slideCount &&
+        (local.updatedAtMs || 0) >= (deck.updatedAtMs || 0);
+      if (localIsFresh) {
         setHydratedSlidesMap((prev) => ({ ...prev, [deck.id]: local.slides }));
         return normalizeDeckWithTheme(deck, local.slides);
       }
@@ -361,6 +374,11 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
         }
       } catch (err) {
         console.warn('Could not fetch remote slides, using fallback:', err);
+      }
+
+      if (local && local.slides && local.slides.length > 0) {
+        setHydratedSlidesMap((prev) => ({ ...prev, [deck.id]: local.slides }));
+        return normalizeDeckWithTheme(deck, local.slides);
       }
 
       // Emergency reconstruction if slides subcollection is empty (never dead-click on "اشرح")

@@ -236,7 +236,13 @@ export type GameShapeType =
   | 'heart'
   | 'rounded';
 
-export type TraditionalCellMode = 'word' | 'image' | 'mcq';
+export type TraditionalCellMode =
+  | 'word'
+  | 'image'
+  | 'mcq'
+  | 'true_false'
+  | 'order'
+  | 'all';
 
 export interface TraditionalShapeCell {
   id: string;
@@ -250,6 +256,8 @@ export interface TraditionalShapeCell {
   question?: string;
   options?: string[];
   correctIndex?: number;
+  isCorrect?: boolean;
+  orderItems?: string[];
   hideContentUntilClick?: boolean;
 }
 
@@ -270,14 +278,27 @@ export type MiniGameEngineType =
   | 'sequence_order'
   | 'odd_one_out';
 
+export type FlexibleItemMode =
+  | 'default'
+  | 'word'
+  | 'image'
+  | 'question_mcq'
+  | 'true_false'
+  | 'order_sequence'
+  | 'order_letters'
+  | 'all_combined';
+
 export interface EditableGameItem {
   id: string;
   prompt: string;
   subPrompt?: string;
+  displayWord?: string;
   image?: string;
   secondImage?: string;
   options?: string[];
   correctIndex?: number;
+  orderItems?: string[];
+  customMode?: FlexibleItemMode;
   color?: string;
   isCorrect?: boolean;
 }

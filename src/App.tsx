@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { User } from 'firebase/auth';
 import { Navbar } from './components/Navbar';
 import { StudentSelector } from './components/StudentSelector';
 import { LetterPicker } from './components/LetterPicker';
@@ -14,7 +13,6 @@ import { AdminControlModal } from './components/AdminControlModal';
 import { StudyMaterialsStudio } from './components/StudyMaterialsStudio';
 import { PresentationsLibraryView } from './components/PresentationsLibraryView';
 import { MyGamesStudio } from './components/MyGamesStudio';
-import { OwnerDeleteGuardModal } from './components/OwnerDeleteGuardModal';
 import { CERTIFICATE_THEMES } from './components/ChildCertificate';
 import {
   FileText,
@@ -66,9 +64,6 @@ import {
 import { generateQuizQuestions } from './utils/questionGenerator';
 import { sound } from './utils/audio';
 import {
-  auth,
-  isOwnerUser,
-  subscribeOwnerAuth,
   syncLocalDataToFirestore,
   subscribeStudents,
   subscribeCertificates,
@@ -160,51 +155,9 @@ export default function App() {
   });
   const [launchGameId, setLaunchGameId] = useState<string | null>(null);
 
-  // Owner-only deletion lock state
-  const [ownerUser, setOwnerUser] = useState<User | null>(null);
-  const [ownerModalState, setOwnerModalState] = useState<{
-    isOpen: boolean;
-    actionLabel: string | null;
-    execute?: () => Promise<void>;
-    resolve?: (ok: boolean) => void;
-  }>({ isOpen: false, actionLabel: null });
-
-  // Track explicitly deleted certificate IDs so snapshot merges never resurrect them
+  // Track explicitly deleted IDs so live snapshot merges never resurrect them mid-flight
   const deletedCertIdsRef = useRef<Set<string>>(new Set());
-
-  // Subscribe to verified owner authentication state
-  useEffect(() => {
-    return subscribeOwnerAuth((u) => setOwnerUser(u));
-  }, []);
-
-  const requestOwnerProtectedDelete = (
-    actionLabel: string,
-    execute: () => Promise<void>
-  ): Promise<boolean> => {
-    if (isOwnerUser(auth.currentUser)) {
-      return execute()
-        .then(() => true)
-        .catch((err) => {
-          console.error('Owner delete error (prompting re-verification):', err);
-          return new Promise<boolean>((resolve) => {
-            setOwnerModalState({
-              isOpen: true,
-              actionLabel,
-              execute,
-              resolve,
-            });
-          });
-        });
-    }
-    return new Promise<boolean>((resolve) => {
-      setOwnerModalState({
-        isOpen: true,
-        actionLabel,
-        execute,
-        resolve,
-      });
-    });
-  };
+  const deletedGameIdsRef = useRef<Set<string>>(new Set());
 
   // Direct Firestore startup sync & real-time subscriptions (no login for teaching/reading)
   useEffect(() => {
@@ -291,8 +244,12 @@ export default function App() {
         if (!remoteGames || remoteGames.length === 0) return;
         setClassroomGames((prev) => {
           const byId = new Map<string, ClassroomGame>();
-          for (const g of prev) byId.set(g.id, g);
-          for (const rg of remoteGames) byId.set(rg.id, rg);
+          for (const g of prev) {
+            if (!deletedGameIdsRef.current.has(g.id)) byId.set(g.id, g);
+          }
+          for (const rg of remoteGames) {
+            if (!deletedGameIdsRef.current.has(rg.id)) byId.set(rg.id, rg);
+          }
           const defaultOrder = DEFAULT_CLASSROOM_GAMES.map((g) => byId.get(g.id) || g);
           const defaultIdSet = new Set(DEFAULT_CLASSROOM_GAMES.map((g) => g.id));
           const customOnes = Array.from(byId.values()).filter((g) => !defaultIdSet.has(g.id));
@@ -344,9 +301,8 @@ export default function App() {
     );
   };
 
-  const handleRemoveStudent = (id: string): Promise<boolean> => {
-    const target = students.find((s) => s.id === id);
-    return requestOwnerProtectedDelete(`حذف الطالب: ${target?.name || ''}`, async () => {
+  const handleRemoveStudent = async (id: string): Promise<boolean> => {
+    try {
       await deleteStudentFromFirestore(id);
       setStudents((prev) => {
         const updated = prev.filter((s) => s.id !== id);
@@ -357,19 +313,26 @@ export default function App() {
       if (currentStudent?.id === id) {
         setCurrentStudent(null);
       }
-    });
+      return true;
+    } catch (e) {
+      console.error('Failed to delete student from Firebase:', e);
+      return false;
+    }
   };
 
-  const handleClearAllStudents = (): Promise<boolean> => {
-    const count = students.length;
-    return requestOwnerProtectedDelete(`حذف جميع الطلاب (${count})`, async () => {
+  const handleClearAllStudents = async (): Promise<boolean> => {
+    try {
       const idsToDelete = students.map((s) => s.id);
       await deleteStudentsBatchFromFirestore(idsToDelete);
       setStudents([]);
       saveStudents([]);
       setSelectedStudentIds([]);
       setCurrentStudent(null);
-    });
+      return true;
+    } catch (e) {
+      console.error('Failed to clear students from Firebase:', e);
+      return false;
+    }
   };
 
   // Word manager updates
@@ -382,16 +345,19 @@ export default function App() {
     );
   };
 
-  const handleDeleteWord = (id: string): Promise<boolean> => {
-    const target = words.find((w) => w.id === id);
-    return requestOwnerProtectedDelete(`حذف الكلمة: ${target?.word || ''}`, async () => {
+  const handleDeleteWord = async (id: string): Promise<boolean> => {
+    try {
       await deleteCustomWordFromFirestore(id);
       const updated = deleteCustomWord(id);
       setWords(updated);
-    });
+      return true;
+    } catch (e) {
+      console.error('Failed to delete word from Firebase:', e);
+      return false;
+    }
   };
 
-  // Certificate theme & owner-only deletion updates
+  // Certificate theme & manual deletion updates
   const handleUpdateCertificateTheme = (certId: string, themeId: string) => {
     setIssuedCertificates((prev) => {
       const updated = prev.map((c) => (c.id === certId ? { ...c, themeId } : c));
@@ -406,23 +372,24 @@ export default function App() {
     );
   };
 
-  const handleDeleteCertificate = (certId: string): Promise<boolean> => {
-    const target = issuedCertificates.find((c) => c.id === certId);
-    return requestOwnerProtectedDelete(
-      `حذف شهادة الطالب: ${target?.studentName || ''}`,
-      async () => {
-        await deleteCertificateFromFirestore(certId);
-        deletedCertIdsRef.current.add(certId);
-        setIssuedCertificates((prev) => {
-          const updated = prev.filter((c) => c.id !== certId);
-          saveCertificatesLocal(updated);
-          return updated;
-        });
-        if (certId === activeCertificateId) {
-          setActiveCertificateId(null);
-        }
+  const handleDeleteCertificate = async (certId: string): Promise<boolean> => {
+    try {
+      deletedCertIdsRef.current.add(certId);
+      await deleteCertificateFromFirestore(certId);
+      setIssuedCertificates((prev) => {
+        const updated = prev.filter((c) => c.id !== certId);
+        saveCertificatesLocal(updated);
+        return updated;
+      });
+      if (certId === activeCertificateId) {
+        setActiveCertificateId(null);
       }
-    );
+      return true;
+    } catch (e) {
+      deletedCertIdsRef.current.delete(certId);
+      console.error('Failed to delete certificate from Firebase:', e);
+      return false;
+    }
   };
 
   // Sound toggle
@@ -569,27 +536,27 @@ export default function App() {
     await savePresentationToFirestore(deck);
   };
 
-  const handleDeleteSavedPresentation = (id: string): Promise<boolean> => {
-    const target = savedPresentations.find((p) => p.id === id);
-    return requestOwnerProtectedDelete(
-      `حذف العرض التقديمي: ${target?.title || ''}`,
-      async () => {
-        await deletePresentationFromFirestore(id);
-        await deleteLocalPresentation(id);
-        setSavedPresentations((prev) => prev.filter((p) => p.id !== id));
-      }
-    );
+  const handleDeleteSavedPresentation = async (id: string): Promise<boolean> => {
+    try {
+      await deletePresentationFromFirestore(id);
+      await deleteLocalPresentation(id);
+      setSavedPresentations((prev) => prev.filter((p) => p.id !== id));
+      return true;
+    } catch (e) {
+      console.error('Failed to delete presentation from Firebase:', e);
+      return false;
+    }
   };
 
-  const handleDeleteStudyMaterial = (materialId: string): Promise<boolean> => {
-    const target = studyMaterials.find((m) => m.id === materialId);
-    return requestOwnerProtectedDelete(
-      `حذف الكتاب / الملف: ${target?.title || ''}`,
-      async () => {
-        await deleteStudyMaterialFromFirestore(materialId);
-        setStudyMaterials((prev) => prev.filter((m) => m.id !== materialId));
-      }
-    );
+  const handleDeleteStudyMaterial = async (materialId: string): Promise<boolean> => {
+    try {
+      await deleteStudyMaterialFromFirestore(materialId);
+      setStudyMaterials((prev) => prev.filter((m) => m.id !== materialId));
+      return true;
+    } catch (e) {
+      console.error('Failed to delete study material from Firebase:', e);
+      return false;
+    }
   };
 
   const handleSaveWhiteboardDrawing = (dataUrl: string | null) => {
@@ -600,6 +567,7 @@ export default function App() {
   };
 
   const handleSaveClassroomGame = async (updatedGame: ClassroomGame) => {
+    deletedGameIdsRef.current.delete(updatedGame.id);
     saveLocalClassroomGame(updatedGame);
     setClassroomGames((prev) => {
       const exists = prev.some((g) => g.id === updatedGame.id);
@@ -615,13 +583,18 @@ export default function App() {
     }
   };
 
-  const handleDeleteClassroomGame = (gameId: string): Promise<boolean> => {
-    const target = classroomGames.find((g) => g.id === gameId);
-    return requestOwnerProtectedDelete(`حذف اللعبة: ${target?.title || ''}`, async () => {
+  const handleDeleteClassroomGame = async (gameId: string): Promise<boolean> => {
+    try {
+      deletedGameIdsRef.current.add(gameId);
       await deleteClassroomGameFromFirestore(gameId);
       deleteLocalClassroomGame(gameId);
       setClassroomGames((prev) => prev.filter((g) => g.id !== gameId));
-    });
+      return true;
+    } catch (e) {
+      deletedGameIdsRef.current.delete(gameId);
+      console.error('Failed to delete game from Firebase:', e);
+      return false;
+    }
   };
 
   const isToolFullscreenStage =
@@ -647,10 +620,6 @@ export default function App() {
         brandSettings={brandSettings}
         isAdminControlOpen={isAdminControlOpen}
         onOpenAdminControl={() => setIsAdminControlOpen(true)}
-        ownerUser={ownerUser}
-        onOpenOwnerAuth={() =>
-          setOwnerModalState({ isOpen: true, actionLabel: null })
-        }
       />
 
       {/* Stage Step Indicator Banner */}
@@ -1167,27 +1136,6 @@ export default function App() {
           setBrandSettings(newSettings);
           saveBrandSettingsLocal(newSettings);
           await saveBrandSettingsToFirestore(newSettings);
-        }}
-      />
-
-      {/* Owner-Only Deletion Verification Guard Modal */}
-      <OwnerDeleteGuardModal
-        isOpen={ownerModalState.isOpen}
-        ownerUser={ownerUser}
-        actionLabel={ownerModalState.actionLabel}
-        onConfirmAuthorizedAction={
-          ownerModalState.execute
-            ? async () => {
-                const exec = ownerModalState.execute;
-                const resolver = ownerModalState.resolve;
-                if (exec) await exec();
-                resolver?.(true);
-              }
-            : undefined
-        }
-        onClose={() => {
-          ownerModalState.resolve?.(false);
-          setOwnerModalState({ isOpen: false, actionLabel: null });
         }}
       />
 

@@ -15,6 +15,7 @@ import {
 import {
   ClassroomGame,
   EditableGameItem,
+  FlexibleItemMode,
   MiniGameEngineType,
   WordItem,
 } from '../types';
@@ -48,6 +49,17 @@ const ENGINE_OPTIONS: { id: MiniGameEngineType; label: string }[] = [
   { id: 'odd_one_out', label: 'استخرج المختلف' },
 ];
 
+const FLEXIBLE_MODE_OPTIONS: { id: FlexibleItemMode; label: string }[] = [
+  { id: 'default', label: 'الوضع الافتراضي للعبة' },
+  { id: 'word', label: 'كلمة بارزة فقط' },
+  { id: 'image', label: 'صورة + كلمة' },
+  { id: 'question_mcq', label: 'سؤال باختيارات' },
+  { id: 'true_false', label: 'صح أم خطأ' },
+  { id: 'order_sequence', label: 'ترتيب كلمات / جمل / أرقام' },
+  { id: 'order_letters', label: 'ترتيب حروف كلمة' },
+  { id: 'all_combined', label: 'الكل معاً (كلمة + صورة + سؤال + اختيارات/ترتيب)' },
+];
+
 export const GameEditorModal: React.FC<GameEditorModalProps> = ({
   game,
   isNew = false,
@@ -62,6 +74,7 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
     items: (game.items || []).map((it) => ({
       ...it,
       options: it.options ? [...it.options] : undefined,
+      orderItems: it.orderItems ? [...it.orderItems] : undefined,
     })),
   }));
 
@@ -174,14 +187,23 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
         title: draft.title.trim(),
         description: draft.description.trim(),
         categoryLabel: draft.categoryLabel.trim() || 'ألعاب تفاعلية',
-        items: draft.items.slice(0, 60).map((it) => ({
-          ...it,
-          prompt: it.prompt.trim() || 'بطاقة',
-          subPrompt: it.subPrompt?.trim() || undefined,
-          options: it.options
+        items: draft.items.slice(0, 60).map((it) => {
+          const cleanOrder = it.orderItems
+            ? it.orderItems.map((o) => o.trim()).filter(Boolean).slice(0, 12)
+            : undefined;
+          const cleanOpts = it.options
             ? it.options.map((o) => o.trim()).filter(Boolean).slice(0, 8)
-            : undefined,
-        })),
+            : undefined;
+          return {
+            ...it,
+            prompt: it.prompt.trim() || it.displayWord?.trim() || 'بطاقة',
+            subPrompt: it.subPrompt?.trim() || undefined,
+            displayWord: it.displayWord?.trim() || undefined,
+            customMode: it.customMode && it.customMode !== 'default' ? it.customMode : undefined,
+            options: cleanOpts && cleanOpts.length > 0 ? cleanOpts : undefined,
+            orderItems: cleanOrder && cleanOrder.length > 0 ? cleanOrder : undefined,
+          };
+        }),
         updatedAtMs: Date.now(),
       };
       await onSave(cleaned);
@@ -405,8 +427,61 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Prompt + SubPrompt */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Flexible Display Mode Selector for ANY Game */}
+                  <div className="rounded-xl bg-amber-50/70 border border-amber-200/80 p-3 flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-[11px] font-black text-amber-950">
+                      نوع التحدي في هذا العنصر (اختياري — اتركه افتراضياً أو اختر أي نوع):
+                    </label>
+                    <select
+                      value={item.customMode || 'default'}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as FlexibleItemMode;
+                        const patch: Partial<EditableGameItem> = { customMode: nextMode };
+                        if (
+                          (nextMode === 'question_mcq' || nextMode === 'all_combined') &&
+                          (!item.options || item.options.length === 0)
+                        ) {
+                          patch.options = ['الخيار الأول', 'الخيار الثاني', 'الخيار الثالث'];
+                          patch.correctIndex = 0;
+                        }
+                        if (nextMode === 'true_false' && item.isCorrect === undefined) {
+                          patch.isCorrect = true;
+                        }
+                        if (
+                          (nextMode === 'order_sequence' || nextMode === 'all_combined') &&
+                          (!item.orderItems || item.orderItems.length === 0)
+                        ) {
+                          patch.orderItems =
+                            nextMode === 'order_sequence'
+                              ? ['العنصر ١', 'العنصر ٢', 'العنصر ٣']
+                              : undefined;
+                        }
+                        updateItem(item.id, patch);
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-black text-slate-900 cursor-pointer"
+                    >
+                      {FLEXIBLE_MODE_OPTIONS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Prompt + DisplayWord + SubPrompt */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-black text-slate-600 mb-1">
+                        كلمة بارزة للعرض والنطق (اختياري)
+                      </label>
+                      <input
+                        type="text"
+                        value={item.displayWord || ''}
+                        onChange={(e) => updateItem(item.id, { displayWord: e.target.value })}
+                        placeholder="مثال: تُفَّاحَةٌ"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-black text-slate-900"
+                      />
+                    </div>
                     <div>
                       <label className="block text-[11px] font-black text-slate-600 mb-1">
                         {draft.engine === 'word_scramble'
@@ -520,135 +595,326 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
                     </div>
                   )}
 
-                  {/* Options / Choices Editor */}
-                  {engineUsesOptions && (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-black text-slate-700">
-                          {draft.engine === 'sequence_order'
-                            ? 'الكلمات أو الخطوات بالترتيب الصحيح (ستظهر مبعثرة للطالب):'
-                            : 'الاختيارات (اضغط ✓ لتحديد الإجابة الصحيحة):'}
-                        </span>
-                        {(item.options?.length || 0) < 6 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = [...(item.options || [])];
-                              next.push(`خيار ${next.length + 1}`);
-                              updateItem(item.id, { options: next });
-                            }}
-                            className="text-xs font-black text-blue-700 hover:text-blue-900 cursor-pointer"
-                          >
-                            + إضافة اختيار
-                          </button>
+                  {/* Quick Unlock Pills so teacher can add MCQ, True/False, or Ordering to ANY card in ANY game */}
+                  {(() => {
+                    const mode = item.customMode || 'default';
+                    const showMcqSection =
+                      (engineUsesOptions && draft.engine !== 'sequence_order') ||
+                      mode === 'question_mcq' ||
+                      mode === 'all_combined' ||
+                      Boolean(item.options && item.options.length > 0 && draft.engine !== 'sequence_order');
+                    const showOrderSection =
+                      draft.engine === 'sequence_order' ||
+                      mode === 'order_sequence' ||
+                      mode === 'order_letters' ||
+                      (mode === 'all_combined' && Boolean(item.orderItems && item.orderItems.length > 0)) ||
+                      Boolean(item.orderItems && item.orderItems.length > 0);
+                    const showTfSection =
+                      engineUsesIsCorrect || mode === 'true_false';
+
+                    const activeOrderList =
+                      item.orderItems && item.orderItems.length > 0
+                        ? item.orderItems
+                        : draft.engine === 'sequence_order' && item.options
+                          ? item.options
+                          : [];
+
+                    return (
+                      <div className="space-y-3">
+                        {/* Quick Add Buttons */}
+                        {(!showMcqSection || !showOrderSection || !showTfSection) && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <span className="text-[11px] font-black text-slate-500">
+                              أضف للعنصر:
+                            </span>
+                            {!showMcqSection && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  sound.playClick();
+                                  updateItem(item.id, {
+                                    options: ['الخيار الأول', 'الخيار الثاني', 'الخيار الثالث'],
+                                    correctIndex: 0,
+                                    customMode:
+                                      mode === 'default' && !engineUsesOptions
+                                        ? 'all_combined'
+                                        : mode,
+                                  });
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-900 font-black text-[11px] cursor-pointer"
+                              >
+                                + إضافة اختيارات
+                              </button>
+                            )}
+                            {!showOrderSection && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  sound.playClick();
+                                  updateItem(item.id, {
+                                    orderItems: ['الكلمة ١', 'الكلمة ٢', 'الكلمة ٣'],
+                                    customMode:
+                                      mode === 'default' && draft.engine !== 'sequence_order'
+                                        ? 'all_combined'
+                                        : mode,
+                                  });
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-900 font-black text-[11px] cursor-pointer"
+                              >
+                                + إضافة ترتيب كلمات / خطوات
+                              </button>
+                            )}
+                            {!showTfSection && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  sound.playClick();
+                                  updateItem(item.id, {
+                                    isCorrect: true,
+                                    customMode: 'true_false',
+                                  });
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-black text-[11px] cursor-pointer"
+                              >
+                                + تفعيل صح / خطأ
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Options / MCQ Editor */}
+                        {showMcqSection && (
+                          <div className="space-y-2 pt-1 rounded-xl border border-slate-200 p-3 bg-slate-50/60">
+                            <div className="flex items-center justify-between flex-wrap gap-2">
+                              <span className="text-[11px] font-black text-slate-700">
+                                الاختيارات (اضغط ✓ لتحديد الإجابة الصحيحة):
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {(item.options?.length || 0) < 6 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = [...(item.options || [])];
+                                      next.push(`خيار ${next.length + 1}`);
+                                      updateItem(item.id, { options: next });
+                                    }}
+                                    className="text-xs font-black text-blue-700 hover:text-blue-900 cursor-pointer"
+                                  >
+                                    + إضافة اختيار
+                                  </button>
+                                )}
+                                {!engineUsesOptions && item.options && (
+                                  <button
+                                    type="button"
+                                    onClick={() => updateItem(item.id, { options: undefined })}
+                                    className="text-[11px] font-bold text-rose-600 cursor-pointer"
+                                  >
+                                    إزالة الاختيارات
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {(item.options || []).map((opt, oIdx) => {
+                                const isCorrect = (item.correctIndex ?? 0) === oIdx;
+                                return (
+                                  <div key={oIdx} className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => updateItem(item.id, { correctIndex: oIdx })}
+                                      className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
+                                        isCorrect
+                                          ? 'bg-emerald-600 border-emerald-600 text-white'
+                                          : 'bg-white border-slate-300 text-slate-400'
+                                      }`}
+                                    >
+                                      <Check className="w-4 h-4" />
+                                    </button>
+                                    <input
+                                      type="text"
+                                      value={opt}
+                                      onChange={(e) => {
+                                        const next = [...(item.options || [])];
+                                        next[oIdx] = e.target.value;
+                                        updateItem(item.id, { options: next });
+                                      }}
+                                      className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-900"
+                                    />
+                                    {(item.options?.length || 0) > 2 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const next = (item.options || []).filter((_, i) => i !== oIdx);
+                                          updateItem(item.id, {
+                                            options: next,
+                                            correctIndex:
+                                              (item.correctIndex ?? 0) >= next.length
+                                                ? 0
+                                                : item.correctIndex,
+                                          });
+                                        }}
+                                        className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0 cursor-pointer"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Sequence / Letter Ordering Editor */}
+                        {showOrderSection && (
+                          <div className="space-y-2 pt-1 rounded-xl border border-purple-200 p-3 bg-purple-50/40">
+                            <div className="flex items-center justify-between flex-wrap gap-2">
+                              <span className="text-[11px] font-black text-purple-950">
+                                عناصر الترتيب بالترتيب الصحيح (ستظهر مبعثرة للطالب):
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {(item.displayWord || item.prompt) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const src = (item.displayWord || item.prompt || '').trim();
+                                      const wordsSplit = src.split(/\s+/).filter(Boolean);
+                                      const result =
+                                        wordsSplit.length >= 2
+                                          ? wordsSplit
+                                          : Array.from(src.replace(/[\u064B-\u065F\u0670\s]/g, ''));
+                                      if (result.length >= 2) {
+                                        updateItem(item.id, {
+                                          orderItems: result.slice(0, 12),
+                                        });
+                                      }
+                                    }}
+                                    className="text-[11px] font-black text-purple-700 hover:text-purple-950 underline cursor-pointer"
+                                  >
+                                    تقسيم تلقائي من الكلمة/العبارة
+                                  </button>
+                                )}
+                                {activeOrderList.length < 12 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = [...activeOrderList];
+                                      next.push(`عنصر ${next.length + 1}`);
+                                      updateItem(
+                                        item.id,
+                                        draft.engine === 'sequence_order' && !item.orderItems
+                                          ? { options: next, orderItems: next }
+                                          : { orderItems: next }
+                                      );
+                                    }}
+                                    className="text-xs font-black text-purple-700 hover:text-purple-900 cursor-pointer"
+                                  >
+                                    + إضافة عنصر
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                              {activeOrderList.map((ord, oIdx) => (
+                                <div key={oIdx} className="flex items-center gap-1.5">
+                                  <span className="w-6 h-6 rounded-md bg-purple-700 text-white text-[11px] font-black flex items-center justify-center shrink-0 tabular-nums">
+                                    {oIdx + 1}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={ord}
+                                    onChange={(e) => {
+                                      const next = [...activeOrderList];
+                                      next[oIdx] = e.target.value;
+                                      updateItem(
+                                        item.id,
+                                        draft.engine === 'sequence_order' && !item.orderItems
+                                          ? { options: next, orderItems: next }
+                                          : { orderItems: next }
+                                      );
+                                    }}
+                                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-black text-slate-900"
+                                  />
+                                  {activeOrderList.length > 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const next = activeOrderList.filter((_, i) => i !== oIdx);
+                                        updateItem(
+                                          item.id,
+                                          draft.engine === 'sequence_order' && !item.orderItems
+                                            ? { options: next, orderItems: next }
+                                            : { orderItems: next }
+                                        );
+                                      }}
+                                      className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0 cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Category Sort Basket Picker */}
+                        {draft.engine === 'category_sort' && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <span className="text-xs font-black text-slate-700">يتبع سلة:</span>
+                            {(draft.categories && draft.categories.length > 0
+                              ? draft.categories
+                              : ['المجموعة الأولى', 'المجموعة الثانية']
+                            ).map((catName, cIdx) => (
+                              <button
+                                key={cIdx}
+                                type="button"
+                                onClick={() => updateItem(item.id, { correctIndex: cIdx })}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-black border cursor-pointer ${
+                                  (item.correctIndex ?? 0) === cIdx
+                                    ? 'bg-emerald-600 border-emerald-600 text-white'
+                                    : 'bg-slate-50 border-slate-300 text-slate-700'
+                                }`}
+                              >
+                                {catName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* True/False & Whack Correct Flag */}
+                        {showTfSection && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <span className="text-xs font-black text-slate-700">الحالة الصحيحة:</span>
+                            <button
+                              type="button"
+                              onClick={() => updateItem(item.id, { isCorrect: true })}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-black border cursor-pointer ${
+                                item.isCorrect
+                                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                                  : 'bg-slate-50 border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              {draft.engine === 'whack_correct' ? 'بطاقة مطلوبة للصيد' : 'العبارة صحيحة (صح)'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => updateItem(item.id, { isCorrect: false })}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-black border cursor-pointer ${
+                                !item.isCorrect
+                                  ? 'bg-rose-600 border-rose-600 text-white'
+                                  : 'bg-slate-50 border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              {draft.engine === 'whack_correct' ? 'بطاقة مشتتة' : 'العبارة خاطئة (خطأ)'}
+                            </button>
+                          </div>
                         )}
                       </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {(item.options || []).map((opt, oIdx) => {
-                          const isCorrect = (item.correctIndex ?? 0) === oIdx;
-                          return (
-                            <div key={oIdx} className="flex items-center gap-1.5">
-                              {engineUsesCorrectIndex && (
-                                <button
-                                  type="button"
-                                  onClick={() => updateItem(item.id, { correctIndex: oIdx })}
-                                  className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
-                                    isCorrect
-                                      ? 'bg-emerald-600 border-emerald-600 text-white'
-                                      : 'bg-slate-50 border-slate-300 text-slate-400'
-                                  }`}
-                                >
-                                  <Check className="w-4 h-4" />
-                                </button>
-                              )}
-                              <input
-                                type="text"
-                                value={opt}
-                                onChange={(e) => {
-                                  const next = [...(item.options || [])];
-                                  next[oIdx] = e.target.value;
-                                  updateItem(item.id, { options: next });
-                                }}
-                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold text-slate-900"
-                              />
-                              {(item.options?.length || 0) > 2 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const next = (item.options || []).filter((_, i) => i !== oIdx);
-                                    updateItem(item.id, {
-                                      options: next,
-                                      correctIndex:
-                                        (item.correctIndex ?? 0) >= next.length
-                                          ? 0
-                                          : item.correctIndex,
-                                    });
-                                  }}
-                                  className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0 cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Category Sort Basket Picker */}
-                  {draft.engine === 'category_sort' && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <span className="text-xs font-black text-slate-700">يتبع سلة:</span>
-                      {(draft.categories && draft.categories.length > 0
-                        ? draft.categories
-                        : ['المجموعة الأولى', 'المجموعة الثانية']
-                      ).map((catName, cIdx) => (
-                        <button
-                          key={cIdx}
-                          type="button"
-                          onClick={() => updateItem(item.id, { correctIndex: cIdx })}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-black border cursor-pointer ${
-                            (item.correctIndex ?? 0) === cIdx
-                              ? 'bg-emerald-600 border-emerald-600 text-white'
-                              : 'bg-slate-50 border-slate-300 text-slate-700'
-                          }`}
-                        >
-                          {catName}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* True/False & Whack Correct Flag */}
-                  {engineUsesIsCorrect && (
-                    <div className="flex items-center gap-2 pt-1">
-                      <span className="text-xs font-black text-slate-700">الحالة الصحيحة:</span>
-                      <button
-                        type="button"
-                        onClick={() => updateItem(item.id, { isCorrect: true })}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-black border cursor-pointer ${
-                          item.isCorrect
-                            ? 'bg-emerald-600 border-emerald-600 text-white'
-                            : 'bg-slate-50 border-slate-300 text-slate-700'
-                        }`}
-                      >
-                        {draft.engine === 'true_false' ? 'العبارة صحيحة (صح)' : 'بطاقة مطلوبة للصيد'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateItem(item.id, { isCorrect: false })}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-black border cursor-pointer ${
-                          !item.isCorrect
-                            ? 'bg-rose-600 border-rose-600 text-white'
-                            : 'bg-slate-50 border-slate-300 text-slate-700'
-                        }`}
-                      >
-                        {draft.engine === 'true_false' ? 'العبارة خاطئة (خطأ)' : 'بطاقة مشتتة'}
-                      </button>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               ))}
             </div>
