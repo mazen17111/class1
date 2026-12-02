@@ -4,10 +4,13 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
   getFirestore,
+  limit,
   onSnapshot,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
@@ -32,7 +35,13 @@ import {
   WordItem,
 } from './types';
 import { compressDataUrlForGame, loadLocalClassroomGames } from './utils/gameStorage';
-import { getLocalMaterialFile } from './utils/materialsDb';
+import {
+  getLocalMaterialFile,
+  isMaterialChunksMarkedSynced,
+  loadLocalStudyMaterialsMeta,
+  markMaterialChunksSynced,
+  removeLocalStudyMaterialMeta,
+} from './utils/materialsDb';
 import { getAllLocalPresentations } from './utils/presentationsDb';
 
 // Initialize Firebase App & Enterprise Named Firestore Database (direct cross-device sync; manual-only deletion)
@@ -92,6 +101,39 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function isQuotaExceededError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('free daily read units') ||
+    lower.includes('free daily write units') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('resource-exhausted')
+  );
+}
+
+export function isOfflineError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    code === 'unavailable' ||
+    lower.includes('the client is offline') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network')
+  );
+}
+
 // Validate Connection to Firestore on startup
 export async function testConnection(): Promise<boolean> {
   try {
@@ -99,7 +141,13 @@ export async function testConnection(): Promise<boolean> {
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (client is offline).');
+      console.warn('Firestore client is offline. Using local storage until connection is restored.');
+      return false;
+    }
+    if (isQuotaExceededError(error)) {
+      console.warn(
+        'Firestore free daily read quota limit exceeded. Running in local persistence mode until quota resets.'
+      );
       return false;
     }
     return true;
@@ -113,7 +161,47 @@ export function sanitizeDocId(rawId: string): string {
 
 function clampString(val: string | undefined, maxLen: number, fallback = ''): string {
   const s = (val ?? fallback).trim();
-  return s.slice(0, maxLen);
+  return s.length > 0 ? s.slice(0, maxLen) : fallback.slice(0, maxLen);
+}
+
+async function withFirestoreRetry<T>(
+  fn: () => Promise<T>,
+  options: { maxAttempts?: number; retryPermissionDenied?: boolean } = {}
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? 4;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const msg = err instanceof Error ? err.message : String(err);
+      const isQuotaError = isQuotaExceededError(err);
+      if (isQuotaError) {
+        throw err;
+      }
+      const isTransient =
+        code === 'unavailable' ||
+        code === 'deadline-exceeded' ||
+        code === 'aborted' ||
+        code === 'internal' ||
+        code === 'unknown' ||
+        msg.includes('network') ||
+        msg.includes('Failed to fetch') ||
+        (Boolean(options.retryPermissionDenied) && code === 'permission-denied' && attempt < 2);
+
+      if (!isTransient || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      const delayMs = 350 * Math.pow(2, attempt);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastError;
 }
 
 // =========================================================================
@@ -143,6 +231,10 @@ export function subscribeStudents(
       onData(list.map(({ _ts, ...rest }) => rest));
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch (wrapped) {
@@ -235,6 +327,10 @@ export function subscribeCertificates(
       onData(list);
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch (wrapped) {
@@ -345,6 +441,10 @@ export function subscribeCustomWords(
       onData(list.map(({ _ts, ...rest }) => rest));
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch (wrapped) {
@@ -413,6 +513,10 @@ export function subscribeBrandSettings(
       }
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.GET, path);
       } catch (wrapped) {
@@ -548,22 +652,42 @@ export function syncLocalDataToFirestore(
         console.warn('Local custom games sync check skipped:', e);
       }
 
-      // Backfill binary file chunks to Firestore for any existing local IndexedDB materials not yet chunk-backed
+      // Backfill any locally-saved study materials & binary chunks that were queued offline / during quota limit
       try {
+        const remoteMatIds = new Set(matSnap.docs.map((d) => d.id));
+        const localMaterials = loadLocalStudyMaterialsMeta();
+        for (const localMat of localMaterials) {
+          const matId = sanitizeDocId(localMat.id);
+          if (!remoteMatIds.has(matId)) {
+            await saveStudyMaterialToFirestore({ ...localMat, id: matId });
+            remoteMatIds.add(matId);
+            if (localMat.sourceType !== 'url') {
+              const localFile = await getLocalMaterialFile(matId);
+              if (localFile && localFile.buffer.byteLength > 0) {
+                await uploadStudyMaterialChunksToFirestore(
+                  matId,
+                  localFile.buffer,
+                  localFile.mimeType || 'application/pdf'
+                );
+              }
+            }
+          }
+        }
+
         for (const matDoc of matSnap.docs) {
           const matId = matDoc.id;
           const d = matDoc.data();
           if (d.sourceType === 'url') continue;
+          if (isMaterialChunksMarkedSynced(matId)) continue;
+          const localFile = await getLocalMaterialFile(matId);
+          if (!localFile || localFile.buffer.byteLength === 0) continue;
           const hasChunks = await hasStudyMaterialChunksInFirestore(matId);
           if (!hasChunks) {
-            const localFile = await getLocalMaterialFile(matId);
-            if (localFile && localFile.buffer.byteLength > 0) {
-              await uploadStudyMaterialChunksToFirestore(
-                matId,
-                localFile.buffer,
-                localFile.mimeType || 'application/pdf'
-              ).catch((e) => console.warn('Background material chunk backfill deferred:', e));
-            }
+            await uploadStudyMaterialChunksToFirestore(
+              matId,
+              localFile.buffer,
+              localFile.mimeType || 'application/pdf'
+            ).catch((e) => console.warn('Background material chunk backfill deferred:', e));
           }
         }
       } catch (e) {
@@ -572,6 +696,10 @@ export function syncLocalDataToFirestore(
 
       return true;
     } catch (error) {
+      if (isQuotaExceededError(error) || isOfflineError(error)) {
+        console.warn('Firestore cloud sync paused (offline or free daily quota reached); local storage active.');
+        return false;
+      }
       console.error('Error syncing local data to Firestore:', error);
       return false;
     }
@@ -615,6 +743,10 @@ export function subscribeStudyMaterials(
       onData(list);
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch (wrapped) {
@@ -632,39 +764,41 @@ export async function saveStudyMaterialToFirestore(material: StudyMaterial): Pro
   try {
     const title = clampString(material.title, 140, 'مادة دراسية');
     const fileUrl = clampString(material.fileUrl, 2000, '');
-    const pageCount = Math.max(1, Math.min(2000, Math.round(material.pageCount || 1)));
-    const lastPage = Math.max(1, Math.min(2000, Math.round(material.lastPage || 1)));
+    const pageCount = Math.max(1, Math.min(5000, Math.round(material.pageCount || 1)));
+    const lastPage = Math.max(1, Math.min(5000, Math.round(material.lastPage || 1)));
     const inlineImage =
       material.inlineImage && material.inlineImage.length <= 490000
         ? material.inlineImage
         : undefined;
 
-    await runTransaction(db, async (tx) => {
-      const existingSnap = await tx.get(ref);
-      if (!existingSnap.exists()) {
-        const payload: Record<string, unknown> = {
-          id,
-          title,
-          sourceType: material.sourceType,
-          fileUrl,
-          pageCount,
-          lastPage,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (inlineImage) {
-          payload.inlineImage = inlineImage;
+    await withFirestoreRetry(() =>
+      runTransaction(db, async (tx) => {
+        const existingSnap = await tx.get(ref);
+        if (!existingSnap.exists()) {
+          const payload: Record<string, unknown> = {
+            id,
+            title,
+            sourceType: material.sourceType,
+            fileUrl,
+            pageCount,
+            lastPage,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (inlineImage) {
+            payload.inlineImage = inlineImage;
+          }
+          tx.set(ref, payload);
+        } else {
+          tx.update(ref, {
+            title,
+            pageCount,
+            lastPage,
+            updatedAt: serverTimestamp(),
+          });
         }
-        tx.set(ref, payload);
-      } else {
-        tx.update(ref, {
-          title,
-          pageCount,
-          lastPage,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    });
+      })
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -683,10 +817,10 @@ export async function updateStudyMaterialProgressInFirestore(
       updatedAt: serverTimestamp(),
     };
     if (patch.lastPage !== undefined) {
-      payload.lastPage = Math.max(1, Math.min(2000, Math.round(patch.lastPage)));
+      payload.lastPage = Math.max(1, Math.min(5000, Math.round(patch.lastPage)));
     }
     if (patch.pageCount !== undefined) {
-      payload.pageCount = Math.max(1, Math.min(2000, Math.round(patch.pageCount)));
+      payload.pageCount = Math.max(1, Math.min(5000, Math.round(patch.pageCount)));
     }
     if (patch.title !== undefined) {
       payload.title = clampString(patch.title, 140, 'مادة دراسية');
@@ -697,98 +831,124 @@ export async function updateStudyMaterialProgressInFirestore(
   }
 }
 
-const MATERIAL_CHUNK_CHAR_SIZE = 340000;
-const MAX_MATERIAL_CHUNKS = 500;
+// 510,000 raw bytes is divisible by 3 -> exactly 680,000 base64 chars (< 750KB rule cap and < 1MB Firestore cap)
+const RAW_MATERIAL_CHUNK_BYTES = 510000;
+const MAX_MATERIAL_CHUNKS = 2000;
+const inFlightMaterialUploads = new Map<string, Promise<void>>();
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const blockSize = 0x8000;
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const blockSize = 0x2000;
   let binary = '';
   for (let i = 0; i < bytes.length; i += blockSize) {
     const slice = bytes.subarray(i, i + blockSize);
-    let chunkStr = '';
+    let part = '';
     for (let j = 0; j < slice.length; j++) {
-      chunkStr += String.fromCharCode(slice[j]);
+      part += String.fromCharCode(slice[j]);
     }
-    binary += chunkStr;
+    binary += part;
   }
   return btoa(binary);
 }
 
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
+function base64ToUint8Array(base64: string): Uint8Array {
   const binary = atob(base64);
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return bytes.buffer;
+  return bytes;
 }
 
 export async function hasStudyMaterialChunksInFirestore(materialId: string): Promise<boolean> {
   const id = sanitizeDocId(materialId);
+  if (isMaterialChunksMarkedSynced(id)) return true;
   try {
-    const snap = await getDocs(collection(db, 'studyMaterials', id, 'chunks'));
-    return !snap.empty;
+    const snap = await getDocs(
+      query(collection(db, 'studyMaterials', id, 'chunks'), limit(1))
+    );
+    const exists = !snap.empty;
+    if (exists) {
+      markMaterialChunksSynced(id, true);
+    }
+    return exists;
   } catch {
     return false;
   }
 }
 
-export async function uploadStudyMaterialChunksToFirestore(
+export function uploadStudyMaterialChunksToFirestore(
   materialId: string,
   buffer: ArrayBuffer,
   mimeType: string,
   onProgress?: (current: number, total: number) => void
 ): Promise<void> {
   const id = sanitizeDocId(materialId);
-  const path = `studyMaterials/${id}/chunks`;
-  const cleanMime = clampString(mimeType, 120, 'application/pdf') || 'application/pdf';
-
-  const base64 = arrayBufferToBase64(buffer);
-  if (!base64) return;
-
-  const totalChunks = Math.ceil(base64.length / MATERIAL_CHUNK_CHAR_SIZE);
-  if (totalChunks > MAX_MATERIAL_CHUNKS) {
-    throw new Error(
-      'حجم الملف كبير جداً للحفظ السحابي المباشر (الحد الأقصى 120 ميجابايت تقريباً). يمكنك تقسيم الكتاب أو استخدام رابط Google Drive.'
-    );
+  const existingTask = inFlightMaterialUploads.get(id);
+  if (existingTask) {
+    return existingTask;
   }
 
-  try {
-    for (let i = 0; i < totalChunks; i++) {
-      const chunkKey = `c_${i}`;
-      const chunkRef = doc(db, 'studyMaterials', id, 'chunks', chunkKey);
-      const segment = base64.slice(
-        i * MATERIAL_CHUNK_CHAR_SIZE,
-        (i + 1) * MATERIAL_CHUNK_CHAR_SIZE
+  const task = (async () => {
+    const path = `studyMaterials/${id}/chunks`;
+    const cleanMime = clampString(mimeType, 120, 'application/pdf');
+    const bytes = new Uint8Array(buffer);
+    if (bytes.byteLength === 0) return;
+
+    const totalChunks = Math.ceil(bytes.byteLength / RAW_MATERIAL_CHUNK_BYTES);
+    if (totalChunks > MAX_MATERIAL_CHUNKS) {
+      throw new Error(
+        'حجم الملف كبير جداً للحفظ السحابي المباشر (الحد الأقصى 950 ميجابايت تقريباً). يمكنك تقسيم الكتاب أو استخدام رابط Google Drive.'
       );
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(chunkRef);
-        if (!snap.exists()) {
-          tx.set(chunkRef, {
-            id: chunkKey,
-            materialId: id,
-            chunkIndex: i,
-            totalChunks,
-            mimeType: cleanMime,
-            data: segment,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          tx.update(chunkRef, {
-            totalChunks,
-            mimeType: cleanMime,
-            data: segment,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      });
-      onProgress?.(i + 1, totalChunks);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+
+    try {
+      let completedCount = 0;
+      const concurrency = 4;
+      let nextIndex = 0;
+
+      const worker = async () => {
+        while (nextIndex < totalChunks) {
+          const i = nextIndex++;
+          const startByte = i * RAW_MATERIAL_CHUNK_BYTES;
+          const endByte = Math.min(bytes.byteLength, startByte + RAW_MATERIAL_CHUNK_BYTES);
+          const slice = bytes.subarray(startByte, endByte);
+          const segment = uint8ArrayToBase64(slice);
+
+          const chunkKey = `c_${i}`;
+          const chunkRef = doc(db, 'studyMaterials', id, 'chunks', chunkKey);
+
+          await withFirestoreRetry(
+            () =>
+              setDoc(chunkRef, {
+                id: chunkKey,
+                materialId: id,
+                chunkIndex: i,
+                totalChunks,
+                mimeType: cleanMime,
+                data: segment,
+                updatedAt: serverTimestamp(),
+              }),
+            { maxAttempts: 4, retryPermissionDenied: true }
+          );
+
+          completedCount += 1;
+          onProgress?.(completedCount, totalChunks);
+        }
+      };
+
+      const workerCount = Math.min(concurrency, totalChunks);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      markMaterialChunksSynced(id, true);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  })().finally(() => {
+    inFlightMaterialUploads.delete(id);
+  });
+
+  inFlightMaterialUploads.set(id, task);
+  return task;
 }
 
 export async function fetchStudyMaterialFileFromFirestore(
@@ -820,14 +980,35 @@ export async function fetchStudyMaterialFileFromFirestore(
       return null;
     }
 
-    const mimeType = parts[0].mimeType || 'application/pdf';
-    const combinedBase64 = parts
-      .slice(0, expectedTotal)
-      .map((p) => p.data)
-      .join('');
-    const buffer = base64ToArrayBuffer(combinedBase64);
-    return { buffer, mimeType };
+    const orderedParts = parts.slice(0, expectedTotal);
+    const mimeType = orderedParts[0].mimeType || 'application/pdf';
+
+    // Check if every non-final chunk is clean 4-char aligned without mid-stream '=' padding
+    const allCleanlyAligned = orderedParts.every((p, idx) => {
+      if (idx === orderedParts.length - 1) return true;
+      return p.data.length % 4 === 0 && !p.data.includes('=');
+    });
+
+    if (allCleanlyAligned) {
+      const decodedChunks = orderedParts.map((p) => base64ToUint8Array(p.data));
+      const totalBytes = decodedChunks.reduce((sum, arr) => sum + arr.byteLength, 0);
+      const combined = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of decodedChunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return { buffer: combined.buffer, mimeType };
+    }
+
+    const combinedBase64 = orderedParts.map((p) => p.data).join('');
+    const bytes = base64ToUint8Array(combinedBase64);
+    return { buffer: bytes.buffer as ArrayBuffer, mimeType };
   } catch (error) {
+    if (isQuotaExceededError(error) || isOfflineError(error)) {
+      console.warn(`Firestore read paused for ${path}; falling back to local cache.`);
+      throw error;
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -847,6 +1028,8 @@ export async function deleteStudyMaterialFromFirestore(materialId: string): Prom
       await deleteDoc(doc(db, 'studyMaterials', id, 'chunks', c.id));
     }
     await deleteDoc(doc(db, 'studyMaterials', id));
+    markMaterialChunksSynced(id, false);
+    removeLocalStudyMaterialMeta(id);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -870,6 +1053,10 @@ export async function fetchMaterialAnnotationsFromFirestore(
     });
     return map;
   } catch (error) {
+    if (isQuotaExceededError(error) || isOfflineError(error)) {
+      console.warn(`Firestore read paused for ${path}; falling back to local cache.`);
+      throw error;
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -880,7 +1067,7 @@ export async function saveMaterialAnnotationToFirestore(
   imageData: string
 ): Promise<void> {
   const id = sanitizeDocId(materialId);
-  const cleanPage = Math.max(1, Math.min(2000, Math.round(pageNumber)));
+  const cleanPage = Math.max(1, Math.min(5000, Math.round(pageNumber)));
   const pageKey = `p_${cleanPage}`;
   const path = `studyMaterials/${id}/annotations/${pageKey}`;
   const ref = doc(db, 'studyMaterials', id, 'annotations', pageKey);
@@ -1026,10 +1213,10 @@ async function sanitizeSlideForFirestore(slide: PresentationSlide): Promise<Reco
   };
 
   let out = await buildPayload(620, false);
-  if (JSON.stringify(out).length > 780000) {
+  if (JSON.stringify(out).length > 720000) {
     out = await buildPayload(360, true);
   }
-  if (JSON.stringify(out).length > 780000) {
+  if (JSON.stringify(out).length > 720000) {
     out = await buildPayload(240, true);
   }
   return out;
@@ -1072,6 +1259,10 @@ export function subscribePresentations(
       onData(list);
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch (wrapped) {
@@ -1088,6 +1279,16 @@ export async function fetchPresentationSlidesFromFirestore(
   const id = sanitizeDocId(presentationId);
   const path = `presentations/${id}/slides`;
   try {
+    if (maxSlides === 1) {
+      const firstSnap = await getDoc(doc(db, 'presentations', id, 'slides', 's_0'));
+      if (firstSnap.exists()) {
+        const d = firstSnap.data();
+        if (d.slideData) {
+          return [d.slideData as PresentationSlide];
+        }
+      }
+      return [];
+    }
     const snap = await getDocs(collection(db, 'presentations', id, 'slides'));
     const rows: { index: number; slide: PresentationSlide }[] = [];
     snap.forEach((docSnap) => {
@@ -1103,6 +1304,10 @@ export async function fetchPresentationSlidesFromFirestore(
     rows.sort((a, b) => a.index - b.index);
     return rows.map((r) => r.slide);
   } catch (error) {
+    if (isQuotaExceededError(error) || isOfflineError(error)) {
+      console.warn(`Firestore read paused for ${path}; falling back to local cache.`);
+      throw error;
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -1148,31 +1353,11 @@ export async function savePresentationToFirestore(
         ? clampString(presentation.externalUrl, 2000, '')
         : undefined;
 
-    await runTransaction(db, async (tx) => {
-      const existingSnap = await tx.get(ref);
-      const baseDoc: Record<string, unknown> = {
-        id,
-        title,
-        letterId,
-        letterChar,
-        letterName,
-        slideCount,
-        transitionEnabled,
-        transitionType,
-        theme,
-        updatedAt: serverTimestamp(),
-      };
-      if (isExternal) {
-        baseDoc.isExternal = true;
-        if (externalType) baseDoc.externalType = externalType;
-        if (externalUrl) baseDoc.externalUrl = externalUrl;
-      }
-
-      if (!existingSnap.exists()) {
-        baseDoc.createdAt = serverTimestamp();
-        tx.set(ref, baseDoc);
-      } else {
-        const updatePayload: Record<string, unknown> = {
+    await withFirestoreRetry(() =>
+      runTransaction(db, async (tx) => {
+        const existingSnap = await tx.get(ref);
+        const baseDoc: Record<string, unknown> = {
+          id,
           title,
           letterId,
           letterChar,
@@ -1184,41 +1369,70 @@ export async function savePresentationToFirestore(
           updatedAt: serverTimestamp(),
         };
         if (isExternal) {
-          updatePayload.isExternal = true;
-          if (externalType) updatePayload.externalType = externalType;
-          if (externalUrl) updatePayload.externalUrl = externalUrl;
+          baseDoc.isExternal = true;
+          if (externalType) baseDoc.externalType = externalType;
+          if (externalUrl) baseDoc.externalUrl = externalUrl;
         }
-        tx.update(ref, updatePayload);
-      }
-    });
 
-    // Save each slide in ordered subcollection docs s_0..s_{N-1}
-    const existingSlidesSnap = await getDocs(collection(db, 'presentations', id, 'slides'));
-    const keepKeys = new Set<string>();
-
-    for (let i = 0; i < Math.min(250, presentation.slides.length); i++) {
-      const slideKey = `s_${i}`;
-      keepKeys.add(slideKey);
-      const slideRef = doc(db, 'presentations', id, 'slides', slideKey);
-      const safeSlideData = await sanitizeSlideForFirestore(presentation.slides[i]);
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(slideRef);
-        if (!snap.exists()) {
-          tx.set(slideRef, {
-            id: slideKey,
-            presentationId: id,
-            slideIndex: i,
-            slideData: safeSlideData,
-            updatedAt: serverTimestamp(),
-          });
+        if (!existingSnap.exists()) {
+          baseDoc.createdAt = serverTimestamp();
+          tx.set(ref, baseDoc);
         } else {
-          tx.update(slideRef, {
-            slideIndex: i,
-            slideData: safeSlideData,
+          const updatePayload: Record<string, unknown> = {
+            title,
+            letterId,
+            letterChar,
+            letterName,
+            slideCount,
+            transitionEnabled,
+            transitionType,
+            theme,
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (isExternal) {
+            updatePayload.isExternal = true;
+            if (externalType) updatePayload.externalType = externalType;
+            if (externalUrl) updatePayload.externalUrl = externalUrl;
+          }
+          tx.update(ref, updatePayload);
         }
-      });
+      })
+    );
+
+    // Save each slide in ordered subcollection docs s_0..s_{N-1} concurrently with retries
+    const existingSlidesSnap = await getDocs(collection(db, 'presentations', id, 'slides'));
+    const totalSlides = Math.min(250, presentation.slides.length);
+    const keepKeys = new Set<string>();
+    for (let i = 0; i < totalSlides; i++) {
+      keepKeys.add(`s_${i}`);
+    }
+
+    let nextSlideIdx = 0;
+    const slideConcurrency = 4;
+    const slideWorker = async () => {
+      while (nextSlideIdx < totalSlides) {
+        const i = nextSlideIdx++;
+        const slideKey = `s_${i}`;
+        const slideRef = doc(db, 'presentations', id, 'slides', slideKey);
+        const safeSlideData = await sanitizeSlideForFirestore(presentation.slides[i]);
+        await withFirestoreRetry(
+          () =>
+            setDoc(slideRef, {
+              id: slideKey,
+              presentationId: id,
+              slideIndex: i,
+              slideData: safeSlideData,
+              updatedAt: serverTimestamp(),
+            }),
+          { maxAttempts: 4, retryPermissionDenied: true }
+        );
+      }
+    };
+
+    if (totalSlides > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(slideConcurrency, totalSlides) }, () => slideWorker())
+      );
     }
 
     // Remove stale trailing slides when deck shrinks
@@ -1270,6 +1484,10 @@ export async function fetchPresentationAnnotationsFromFirestore(
     });
     return map;
   } catch (error) {
+    if (isQuotaExceededError(error) || isOfflineError(error)) {
+      console.warn(`Firestore read paused for ${path}; falling back to local cache.`);
+      throw error;
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -1393,6 +1611,10 @@ export function subscribeClassroomGames(
       onData(list);
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch (wrapped) {
@@ -1640,6 +1862,10 @@ export function subscribeWhiteboardDrawing(
       }
     },
     (error) => {
+      if (isQuotaExceededError(error)) {
+        if (onError) onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.GET, path);
       } catch (wrapped) {

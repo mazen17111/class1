@@ -88,12 +88,19 @@ import {
   deleteClassroomGameFromFirestore,
   subscribeWhiteboardDrawing,
   saveWhiteboardDrawingToFirestore,
+  isQuotaExceededError,
+  isOfflineError,
 } from './firebase';
 import {
   saveLocalPresentation,
   getAllLocalPresentations,
   deleteLocalPresentation,
 } from './utils/presentationsDb';
+import {
+  loadLocalStudyMaterialsMeta,
+  removeLocalStudyMaterialMeta,
+  markMaterialChunksSynced,
+} from './utils/materialsDb';
 
 let lastAutoCertThemeIdx = -1;
 
@@ -135,7 +142,9 @@ export default function App() {
   const [soundEnabled, setSoundEnabled] = useState(true);
 
   // Study Materials & Whiteboard session persistence
-  const [studyMaterials, setStudyMaterials] = useState<StudyMaterial[]>([]);
+  const [studyMaterials, setStudyMaterials] = useState<StudyMaterial[]>(() =>
+    loadLocalStudyMaterialsMeta()
+  );
   const [activeStudyMaterialId, setActiveStudyMaterialId] = useState<string | null>(null);
   const [openAddMaterialModal, setOpenAddMaterialModal] = useState(false);
   const [whiteboardDrawingUrl, setWhiteboardDrawingUrl] = useState<string | null>(null);
@@ -158,6 +167,7 @@ export default function App() {
   // Track explicitly deleted IDs so live snapshot merges never resurrect them mid-flight
   const deletedCertIdsRef = useRef<Set<string>>(new Set());
   const deletedGameIdsRef = useRef<Set<string>>(new Set());
+  const deletedMaterialIdsRef = useRef<Set<string>>(new Set());
 
   // Direct Firestore startup sync & real-time subscriptions (no login for teaching/reading)
   useEffect(() => {
@@ -187,12 +197,19 @@ export default function App() {
       );
       if (!isMounted) return;
       setIsFirebaseConnected(ok);
+      if (!ok) return;
+
+      const handleSubscriptionError = (err: Error) => {
+        if (isQuotaExceededError(err) || isOfflineError(err)) {
+          setIsFirebaseConnected(false);
+        }
+      };
 
       unsubStudents = subscribeStudents((remoteStudents) => {
         setIsFirebaseConnected(true);
         setStudents(remoteStudents);
         saveStudents(remoteStudents);
-      });
+      }, handleSubscriptionError);
 
       unsubCerts = subscribeCertificates((remoteCerts) => {
         setIssuedCertificates((prev) => {
@@ -209,21 +226,35 @@ export default function App() {
           saveCertificatesLocal(merged);
           return merged;
         });
-      });
+      }, handleSubscriptionError);
 
       unsubWords = subscribeCustomWords((remoteCustomWords) => {
         const updated = saveAllCustomWords(remoteCustomWords);
         setWords(updated);
-      });
+      }, handleSubscriptionError);
 
       unsubBrand = subscribeBrandSettings((remoteSettings) => {
         setBrandSettings(remoteSettings);
         saveBrandSettingsLocal(remoteSettings);
-      });
+      }, handleSubscriptionError);
 
       unsubMaterials = subscribeStudyMaterials((remoteMaterials) => {
-        setStudyMaterials(remoteMaterials);
-      });
+        setStudyMaterials((prev) => {
+          const byId = new Map<string, StudyMaterial>();
+          for (const local of loadLocalStudyMaterialsMeta()) {
+            if (!deletedMaterialIdsRef.current.has(local.id)) byId.set(local.id, local);
+          }
+          for (const item of prev) {
+            if (!deletedMaterialIdsRef.current.has(item.id)) byId.set(item.id, item);
+          }
+          for (const remote of remoteMaterials) {
+            if (!deletedMaterialIdsRef.current.has(remote.id)) byId.set(remote.id, remote);
+          }
+          return Array.from(byId.values()).sort(
+            (a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0)
+          );
+        });
+      }, handleSubscriptionError);
 
       unsubPresentations = subscribePresentations((remoteDecks) => {
         setSavedPresentations((prev) => {
@@ -238,7 +269,7 @@ export default function App() {
             slides: prevSlidesById.get(d.id) || d.slides,
           }));
         });
-      });
+      }, handleSubscriptionError);
 
       unsubGames = subscribeClassroomGames((remoteGames) => {
         if (!remoteGames || remoteGames.length === 0) return;
@@ -257,11 +288,11 @@ export default function App() {
           saveAllLocalClassroomGames(merged);
           return merged;
         });
-      });
+      }, handleSubscriptionError);
 
       unsubWhiteboard = subscribeWhiteboardDrawing((remoteDrawing) => {
         setWhiteboardDrawingUrl(remoteDrawing);
-      });
+      }, handleSubscriptionError);
     };
 
     initFirestore();
@@ -533,7 +564,16 @@ export default function App() {
       const filtered = prev.filter((p) => p.id !== deck.id);
       return [deck, ...filtered];
     });
-    await savePresentationToFirestore(deck);
+    try {
+      await savePresentationToFirestore(deck);
+    } catch (e) {
+      if (isQuotaExceededError(e) || isOfflineError(e)) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.warn('Presentation saved locally and queued for Firebase sync:', msg);
+        return;
+      }
+      throw e;
+    }
   };
 
   const handleDeleteSavedPresentation = async (id: string): Promise<boolean> => {
@@ -550,10 +590,16 @@ export default function App() {
 
   const handleDeleteStudyMaterial = async (materialId: string): Promise<boolean> => {
     try {
-      await deleteStudyMaterialFromFirestore(materialId);
+      deletedMaterialIdsRef.current.add(materialId);
+      removeLocalStudyMaterialMeta(materialId);
+      markMaterialChunksSynced(materialId, false);
       setStudyMaterials((prev) => prev.filter((m) => m.id !== materialId));
+      await deleteStudyMaterialFromFirestore(materialId).catch((e) =>
+        console.warn('Remote study material delete deferred or offline:', e)
+      );
       return true;
     } catch (e) {
+      deletedMaterialIdsRef.current.delete(materialId);
       console.error('Failed to delete study material from Firebase:', e);
       return false;
     }
@@ -579,7 +625,11 @@ export default function App() {
     try {
       await saveClassroomGameToFirestore(updatedGame);
     } catch (e) {
-      console.error('Failed to save custom game to Firebase:', e);
+      if (isQuotaExceededError(e) || isOfflineError(e)) {
+        console.warn('Classroom game saved locally and queued for Firebase sync.');
+      } else {
+        console.error('Failed to save custom game to Firebase:', e);
+      }
     }
   };
 

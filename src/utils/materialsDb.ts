@@ -172,3 +172,70 @@ export async function deleteLocalAnnotationsForMaterial(materialId: string): Pro
     // ignore
   }
 }
+
+const LOCAL_MATERIALS_META_KEY = 'wael_local_study_materials_v1';
+const SYNCED_CHUNKS_KEY = 'wael_synced_material_chunks_v1';
+
+export function loadLocalStudyMaterialsMeta(): import('../types').StudyMaterial[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_MATERIALS_META_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function upsertLocalStudyMaterialMeta(mat: import('../types').StudyMaterial): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const current = loadLocalStudyMaterialsMeta();
+    const filtered = current.filter((m) => m.id !== mat.id);
+    const next = [mat, ...filtered].slice(0, 100);
+    window.localStorage.setItem(LOCAL_MATERIALS_META_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function removeLocalStudyMaterialMeta(id: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const current = loadLocalStudyMaterialsMeta();
+    const next = current.filter((m) => m.id !== id);
+    window.localStorage.setItem(LOCAL_MATERIALS_META_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
+export function isMaterialChunksMarkedSynced(id: string): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    const raw = window.localStorage.getItem(SYNCED_CHUNKS_KEY);
+    if (!raw) return false;
+    const map = JSON.parse(raw) as Record<string, boolean>;
+    return Boolean(map && map[id]);
+  } catch {
+    return false;
+  }
+}
+
+export function markMaterialChunksSynced(id: string, synced = true): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const raw = window.localStorage.getItem(SYNCED_CHUNKS_KEY);
+    const map: Record<string, boolean> = raw ? JSON.parse(raw) : {};
+    if (synced) {
+      map[id] = true;
+    } else {
+      delete map[id];
+    }
+    window.localStorage.setItem(SYNCED_CHUNKS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+

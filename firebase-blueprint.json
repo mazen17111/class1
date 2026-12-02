@@ -617,11 +617,11 @@
         },
         "chunkIndex": {
           "type": "number",
-          "description": "0-based chunk index (0..500)"
+          "description": "0-based chunk index (0..2000)"
         },
         "totalChunks": {
           "type": "number",
-          "description": "Total number of chunks (1..500)"
+          "description": "Total number of chunks (1..2000)"
         },
         "mimeType": {
           "type": "string",
@@ -632,7 +632,7 @@
         "data": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 450000,
+          "maxLength": 750000,
           "description": "Base64 encoded segment of the uploaded file"
         },
         "updatedAt": {

@@ -39,6 +39,9 @@ import {
   saveLocalAnnotation,
   getLocalAnnotationsForMaterial,
   deleteLocalAnnotationsForMaterial,
+  upsertLocalStudyMaterialMeta,
+  removeLocalStudyMaterialMeta,
+  isMaterialChunksMarkedSynced,
 } from '../utils/materialsDb';
 import {
   saveStudyMaterialToFirestore,
@@ -46,8 +49,11 @@ import {
   uploadStudyMaterialChunksToFirestore,
   fetchStudyMaterialFileFromFirestore,
   hasStudyMaterialChunksInFirestore,
+  deleteStudyMaterialFromFirestore,
   fetchMaterialAnnotationsFromFirestore,
   saveMaterialAnnotationToFirestore,
+  isQuotaExceededError,
+  isOfflineError,
 } from '../firebase';
 import {
   PdfPageCanvasView,
@@ -206,11 +212,14 @@ function fileToCompressedImageDataUrl(
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
-        let url = c.toDataURL('image/jpeg', 0.86);
-        if (url.length > 460000) {
-          url = c.toDataURL('image/jpeg', 0.65);
+        let url = c.toDataURL('image/jpeg', 0.84);
+        if (url.length > 440000) {
+          url = c.toDataURL('image/jpeg', 0.62);
         }
-        resolve({ dataUrl: url, width: w, height: h });
+        if (url.length > 440000) {
+          url = c.toDataURL('image/jpeg', 0.42);
+        }
+        resolve({ dataUrl: url.length <= 480000 ? url : '', width: w, height: h });
       };
       img.onerror = () => reject(new Error('Image load error'));
       img.src = String(reader.result);
@@ -244,6 +253,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     null
   );
   const [uploadError, setUploadError] = useState('');
+  const [cloudNotice, setCloudNotice] = useState('');
 
   // Book Viewer state
   const [currentPage, setCurrentPage] = useState(1);
@@ -730,8 +740,11 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
         if (cancelled) return;
 
         if (localFile) {
-          // Silently verify this local file is also backed up into Firestore chunks
-          if (activeMaterial.sourceType !== 'url') {
+          // Silently verify this local file is also backed up into Firestore chunks (only if not yet marked synced)
+          if (
+            activeMaterial.sourceType !== 'url' &&
+            !isMaterialChunksMarkedSynced(activeMaterial.id)
+          ) {
             hasStudyMaterialChunksInFirestore(activeMaterial.id)
               .then((exists) => {
                 if (!exists && !cancelled && localFile.buffer.byteLength > 0) {
@@ -1202,10 +1215,14 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     setIsUploading(true);
     setUploadProgress(null);
 
+    let createdRemoteId: string | null = null;
+
     try {
-      const isPdf =
-        file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-      const isImage = file.type.startsWith('image/');
+      const lowerName = file.name.toLowerCase();
+      const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+      const isImage =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(lowerName);
 
       if (!isPdf && !isImage) {
         setUploadError('يرجى اختيار ملف PDF أو صورة صالحة (PNG, JPG, WebP).');
@@ -1214,11 +1231,19 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       }
 
       const buffer = await file.arrayBuffer();
+      if (buffer.byteLength === 0) {
+        setUploadError('الملف المختار فارغ ولا يمكن رفعه.');
+        setIsUploading(false);
+        return;
+      }
+
       const id = `mat_${Date.now()}`;
-      const mimeType = file.type || (isPdf ? 'application/pdf' : 'image/png');
+      const mimeType =
+        (file.type && file.type.trim()) || (isPdf ? 'application/pdf' : 'image/png');
+      const strippedTitle = file.name.replace(/\.[^/.]+$/, '').trim();
       const defaultTitle =
-        titleInput.trim() ||
-        file.name.replace(/\.[^/.]+$/, '').slice(0, 120) ||
+        titleInput.trim().slice(0, 120) ||
+        strippedTitle.slice(0, 120) ||
         'مادة دراسية جديدة';
 
       let detectedPages = 1;
@@ -1226,16 +1251,27 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       const sourceType: StudyMaterialSourceType = isPdf ? 'pdf_file' : 'image_file';
 
       if (isPdf) {
-        const loadingTask = pdfjsLib.getDocument({
-          data: buffer.slice(0),
-          ...PDFJS_COMMON_OPTIONS,
-        });
-        const pdf = await loadingTask.promise;
-        detectedPages = Math.max(1, pdf.numPages);
-        await loadingTask.destroy();
+        try {
+          const loadingTask = pdfjsLib.getDocument({
+            data: buffer.slice(0),
+            ...PDFJS_COMMON_OPTIONS,
+          });
+          const pdf = await loadingTask.promise;
+          detectedPages = Math.max(1, Math.min(5000, pdf.numPages || 1));
+          await loadingTask.destroy().catch(() => {});
+        } catch (pdfProbeErr) {
+          console.warn('PDF page count probe skipped, defaulting to 1 page:', pdfProbeErr);
+          detectedPages = 1;
+        }
       } else {
-        const compressed = await fileToCompressedImageDataUrl(file);
-        inlineImage = compressed.dataUrl;
+        try {
+          const compressed = await fileToCompressedImageDataUrl(file);
+          if (compressed.dataUrl) {
+            inlineImage = compressed.dataUrl;
+          }
+        } catch (imgErr) {
+          console.warn('Inline image preview skipped, saving binary chunks:', imgErr);
+        }
       }
 
       await saveLocalMaterialFile(id, buffer, mimeType);
@@ -1252,13 +1288,40 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
         updatedAtMs: Date.now(),
       };
 
-      // Save parent metadata doc first, then permanently persist full binary chunks in Firestore
-      await saveStudyMaterialToFirestore(newMat);
-      await uploadStudyMaterialChunksToFirestore(id, buffer, mimeType, (cur, tot) =>
-        setUploadProgress({ current: cur, total: tot })
-      );
+      upsertLocalStudyMaterialMeta(newMat);
 
-      onMaterialsChange((prev) => [newMat, ...prev]);
+      let syncedToCloud = false;
+      let deferredReason = '';
+
+      try {
+        // Save parent metadata doc first, then permanently persist full binary chunks in Firestore
+        await saveStudyMaterialToFirestore(newMat);
+        createdRemoteId = id;
+
+        await uploadStudyMaterialChunksToFirestore(id, buffer, mimeType, (cur, tot) =>
+          setUploadProgress({ current: cur, total: tot })
+        );
+        syncedToCloud = true;
+      } catch (cloudErr) {
+        const isQuota = isQuotaExceededError(cloudErr);
+        const isOffline = isOfflineError(cloudErr);
+
+        if (!isQuota && !isOffline) {
+          throw cloudErr;
+        }
+
+        deferredReason = isQuota
+          ? 'تم حفظ الملف وفتحه على هذا الجهاز الآن. تم بلوغ الحد اليومي المجاني لقاعدة Firebase؛ ستتم المزامنة السحابية تلقائياً فور تجدد الحصة.'
+          : 'تم حفظ الملف وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase تلقائياً عند توفر الاتصال.';
+      }
+
+      if (!syncedToCloud && createdRemoteId) {
+        // Leave parent metadata or let syncLocalDataToFirestore backfill chunks cleanly later
+        console.warn('Study material saved locally and queued for Firebase sync:', deferredReason);
+      }
+
+      setCloudNotice(syncedToCloud ? '' : deferredReason);
+      onMaterialsChange((prev) => [newMat, ...prev.filter((m) => m.id !== id)]);
       onSelectMaterial(id);
 
       sound.playSuccess();
@@ -1269,11 +1332,19 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       tryEnterFullscreen(document.documentElement);
     } catch (err) {
       console.error('Upload error:', err);
-      const msg =
-        err instanceof Error && err.message.includes('ميجابايت')
-          ? err.message
-          : 'تعذر حفظ الملف في Firebase. يرجى التأكد من الاتصال وسلامة الملف.';
-      setUploadError(msg);
+      if (createdRemoteId) {
+        deleteStudyMaterialFromFirestore(createdRemoteId).catch(() => {});
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      let friendlyMsg = 'تعذر حفظ الملف في Firebase. يرجى المحاولة مرة أخرى.';
+      if (rawMsg.includes('ميجابايت')) {
+        friendlyMsg = rawMsg;
+      } else if (isQuotaExceededError(err)) {
+        friendlyMsg = 'تم بلوغ الحد اليومي المجاني لقاعدة بيانات Firebase. يرجى المحاولة لاحقاً أو ترقية الخطة.';
+      } else if (isOfflineError(err)) {
+        friendlyMsg = 'يبدو أن الاتصال بالإنترنت منقطع حالياً. تأكد من الاتصال ثم أعد رفع الملف.';
+      }
+      setUploadError(friendlyMsg);
     } finally {
       setIsUploading(false);
       setUploadProgress(null);
@@ -1314,9 +1385,21 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
         updatedAtMs: Date.now(),
       };
 
-      onMaterialsChange((prev) => [newMat, ...prev]);
+      upsertLocalStudyMaterialMeta(newMat);
+      onMaterialsChange((prev) => [newMat, ...prev.filter((m) => m.id !== id)]);
       onSelectMaterial(id);
-      await saveStudyMaterialToFirestore(newMat);
+      try {
+        await saveStudyMaterialToFirestore(newMat);
+        setCloudNotice('');
+      } catch (cloudErr) {
+        if (isQuotaExceededError(cloudErr) || isOfflineError(cloudErr)) {
+          setCloudNotice(
+            'تم حفظ الرابط وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase تلقائياً عند توفر الحصة.'
+          );
+        } else {
+          throw cloudErr;
+        }
+      }
 
       sound.playSuccess();
       setTitleInput('');
@@ -1346,6 +1429,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       deleteLocalMaterialFile(id),
       deleteLocalAnnotationsForMaterial(id),
     ]);
+    removeLocalStudyMaterialMeta(id);
   };
 
   const updateToolColor = (tool: DrawToolId, color: string) => {
@@ -1386,6 +1470,18 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
           : 'max-w-7xl mx-auto px-3 sm:px-5 py-4 sm:py-5'
       }
     >
+      {cloudNotice && !inBookFullscreen && (
+        <div className="mb-3 px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-2">
+          <span>{cloudNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCloudNotice('')}
+            className="p-1 rounded-lg hover:bg-amber-100"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
       {/* Windowed Studio Top Bar (visible when not full-screen) */}
       {!inBookFullscreen && (
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">

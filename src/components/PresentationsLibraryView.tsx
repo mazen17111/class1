@@ -57,6 +57,7 @@ import {
   fetchPresentationSlidesFromFirestore,
   fetchPresentationAnnotationsFromFirestore,
   savePresentationAnnotationToFirestore,
+  isQuotaExceededError,
 } from '../firebase';
 
 interface PresentationsLibraryViewProps {
@@ -245,11 +246,13 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
           setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: local.slides }));
         } else {
           try {
-            const remoteSlides = await fetchPresentationSlidesFromFirestore(p.id, p.slideCount);
+            const previewSlides = await fetchPresentationSlidesFromFirestore(p.id, 1);
             if (!active) return;
-            if (remoteSlides.length > 0) {
-              setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: remoteSlides }));
-              await saveLocalPresentation({ ...p, slides: remoteSlides });
+            if (previewSlides.length > 0) {
+              setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: previewSlides }));
+              if (p.slideCount <= 1) {
+                await saveLocalPresentation({ ...p, slides: previewSlides });
+              }
             } else if (local && local.slides.length > 0) {
               setHydratedSlidesMap((prev) => ({ ...prev, [p.id]: local.slides }));
             }
@@ -474,10 +477,13 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
       setExtUrl('');
       setExtProgress(null);
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'تعذر استيراد ملف الباوربوينت الخارجي. تأكد من سلامة الملف وحاول مجدداً.';
+      const raw = err instanceof Error ? err.message : '';
+      let msg = 'تعذر استيراد ملف الباوربوينت الخارجي وحفظه في Firebase. تأكد من الاتصال وحاول مجدداً.';
+      if (isQuotaExceededError(err)) {
+        msg = 'تم بلوغ الحد اليومي المجاني لقاعدة بيانات Firebase. يرجى المحاولة لاحقاً.';
+      } else if (raw && !raw.startsWith('{')) {
+        msg = raw;
+      }
       setExtError(msg);
     } finally {
       setIsImportingExternal(false);

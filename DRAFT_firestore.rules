@@ -203,8 +203,8 @@ service cloud.firestore {
         && data.sourceType is string && data.sourceType in ['pdf_file', 'image_file', 'url']
         && data.fileUrl is string && data.fileUrl.size() <= 2000
         && (!('inlineImage' in data) || (data.inlineImage is string && data.inlineImage.size() <= 500000))
-        && data.pageCount is number && data.pageCount >= 1 && data.pageCount <= 2000
-        && data.lastPage is number && data.lastPage >= 1 && data.lastPage <= 2000
+        && data.pageCount is number && data.pageCount >= 1 && data.pageCount <= 5000
+        && data.lastPage is number && data.lastPage >= 1 && data.lastPage <= 5000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -218,10 +218,10 @@ service cloud.firestore {
         ])
         && data.id is string && isValidId(data.id) && data.id == chunkKey && data.id.size() <= 40
         && data.materialId is string && isValidId(data.materialId) && data.materialId == materialId
-        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 500
-        && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 500
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 2000
+        && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 2000
         && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120
-        && data.data is string && data.data.size() >= 1 && data.data.size() <= 450000
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 750000
         && data.updatedAt is timestamp;
     }
 
@@ -230,7 +230,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'materialId', 'pageNumber', 'imageData', 'updatedAt'])
         && data.id is string && isValidId(data.id) && data.id == pageKey && data.id.size() <= 40
         && data.materialId is string && isValidId(data.materialId) && data.materialId == materialId
-        && data.pageNumber is number && data.pageNumber >= 1 && data.pageNumber <= 2000
+        && data.pageNumber is number && data.pageNumber >= 1 && data.pageNumber <= 5000
         && data.imageData is string && data.imageData.size() <= 500000
         && data.updatedAt is timestamp;
     }

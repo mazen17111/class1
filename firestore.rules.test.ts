@@ -156,7 +156,7 @@ export const DIRTY_DOZEN_PAYLOADS: SecurityTestCase[] = [
       chunkIndex: 0,
       totalChunks: 1,
       mimeType: 'application/pdf',
-      data: 'x'.repeat(500000),
+      data: 'x'.repeat(800000),
     },
     expectedOutcome: 'PERMISSION_DENIED',
   },
