@@ -164,16 +164,48 @@ export const SmartWhiteboard: React.FC<SmartWhiteboardProps> = ({
     );
   }, []);
 
-  const persistBoardCanvas = useCallback(() => {
+  const persistTimerRef = useRef<number | null>(null);
+  const dirtyBoardRef = useRef(false);
+  const lastPersistedDataUrlRef = useRef<string | null>(initialDrawingDataUrl ?? null);
+
+  const flushPersistBoardCanvas = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    dirtyBoardRef.current = false;
     if (!onSaveDrawingDataUrl) return;
     const canvas = drawCanvasRef.current;
     if (!canvas || canvas.width === 0 || canvas.height === 0) return;
     try {
-      onSaveDrawingDataUrl(canvas.toDataURL('image/png'));
+      const dataUrl = canvas.toDataURL('image/png');
+      if (dataUrl === lastPersistedDataUrlRef.current) return;
+      lastPersistedDataUrlRef.current = dataUrl;
+      onSaveDrawingDataUrl(dataUrl);
     } catch {
       // ignore
     }
   }, [onSaveDrawingDataUrl]);
+
+  const persistBoardCanvas = useCallback(() => {
+    dirtyBoardRef.current = true;
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      flushPersistBoardCanvas();
+    }, 2200);
+  }, [flushPersistBoardCanvas]);
+
+  useEffect(() => {
+    return () => {
+      if (dirtyBoardRef.current) {
+        flushPersistBoardCanvas();
+      } else if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+    };
+  }, [flushPersistBoardCanvas]);
 
   const pushSnapshot = useCallback(
     (persist = true) => {
@@ -694,7 +726,7 @@ export const SmartWhiteboard: React.FC<SmartWhiteboardProps> = ({
             id="btn-whiteboard-back"
             onClick={() => {
               sound.playClick();
-              persistBoardCanvas();
+              flushPersistBoardCanvas();
               onBack();
             }}
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 font-black text-sm border border-slate-200 shadow-xs active:scale-95 transition-all"

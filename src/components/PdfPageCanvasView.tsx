@@ -1,6 +1,11 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, memo } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { sound } from '../utils/audio';
+import {
+  pdfRenderScheduler,
+  getCachedRenderedPage,
+  setCachedRenderedPage,
+} from '../utils/pdfEngine';
 
 export type StudioToolId =
   | 'pen1'
@@ -33,10 +38,13 @@ interface LaserPoint {
 }
 
 interface PdfPageCanvasViewProps {
+  materialId: string;
   pdf: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
   bookTitle: string;
   zoom: number;
+  defaultAspectRatio: number;
+  isPriorityPage?: boolean;
   scrollRootRef: React.RefObject<HTMLDivElement | null>;
   activeTool: StudioToolId;
   toolSettings: Record<Exclude<StudioToolId, 'hand'>, StudioToolSettings>;
@@ -50,11 +58,14 @@ interface PdfPageCanvasViewProps {
 
 const LASER_LIFETIME_MS = 1200;
 
-export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
+const PdfPageCanvasViewInner: React.FC<PdfPageCanvasViewProps> = ({
+  materialId,
   pdf,
   pageNumber,
   bookTitle,
   zoom,
+  defaultAspectRatio,
+  isPriorityPage = false,
   scrollRootRef,
   activeTool,
   toolSettings,
@@ -66,32 +77,55 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
   onCloseColorPicker,
 }) => {
   const pageBoxRef = useRef<HTMLDivElement | null>(null);
+  const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
   const drawCanvasRef = useRef<HTMLCanvasElement>(null);
   const drawCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const laserCanvasRef = useRef<HTMLCanvasElement>(null);
   const laserCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const eraserCursorRef = useRef<HTMLDivElement>(null);
-  const pageImgRef = useRef<HTMLImageElement>(null);
 
-  const [isNearViewport, setIsNearViewport] = useState(pageNumber <= 2);
-  const [renderedPageUrl, setRenderedPageUrl] = useState<string>('');
-  const [pageDims, setPageDims] = useState<{ width: number; height: number }>({
-    width: Math.round(800 * zoom),
-    height: Math.round(1080 * zoom),
+  const computeBaseWidth = () =>
+    Math.min(860, Math.max(320, (scrollRootRef.current?.clientWidth || 880) - 48));
+
+  const [isNearViewport, setIsNearViewport] = useState(pageNumber <= 2 || isPriorityPage);
+  const [hasRenderedPage, setHasRenderedPage] = useState(false);
+  const [pageDims, setPageDims] = useState<{ width: number; height: number }>(() => {
+    const w = Math.round(computeBaseWidth() * zoom);
+    const h = Math.round(w * (defaultAspectRatio > 0 ? defaultAspectRatio : 1.35));
+    return { width: w, height: h };
   });
-  const [isRendering, setIsRendering] = useState(true);
+  const [isRendering, setIsRendering] = useState(false);
 
-  const renderedUrlRef = useRef<string>('');
   const renderSeqRef = useRef<number>(0);
   const dprRef = useRef<number>(1);
   const canvasRectRef = useRef<{ left: number; top: number }>({ left: 0, top: 0 });
+  const persistTimerRef = useRef<number | null>(null);
+  const dirtyInkRef = useRef<boolean>(false);
 
   const activeToolRef = useRef(activeTool);
   const toolSettingsRef = useRef(toolSettings);
   activeToolRef.current = activeTool;
   toolSettingsRef.current = toolSettings;
 
-  // Preserve latest ink locally across zoom changes
+  // Keep baseline dimensions synced cleanly when zoom changes before page renders
+  useEffect(() => {
+    setPageDims((prev) => {
+      const w = Math.round(computeBaseWidth() * zoom);
+      const ratio = prev.width > 0 ? prev.height / prev.width : defaultAspectRatio || 1.35;
+      const h = Math.round(w * ratio);
+      if (prev.width === w && prev.height === h) return prev;
+      return { width: w, height: h };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoom, defaultAspectRatio]);
+
+  useEffect(() => {
+    if (isPriorityPage) {
+      setIsNearViewport(true);
+    }
+  }, [isPriorityPage]);
+
+  // Preserve latest ink locally across zoom changes & unmount/remount cycles
   const latestInkRef = useRef<string | undefined>(initialAnnotationDataUrl);
   useEffect(() => {
     if (initialAnnotationDataUrl && !latestInkRef.current) {
@@ -126,13 +160,39 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
     return dataUrl;
   }, []);
 
-  const persistInk = useCallback(() => {
+  const flushPersistInk = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
     const canvas = drawCanvasRef.current;
     if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+    dirtyInkRef.current = false;
     const url = exportCompactDataUrl(canvas);
+    if (url === latestInkRef.current) return;
     latestInkRef.current = url;
     onSaveAnnotation(pageNumber, url);
   }, [exportCompactDataUrl, onSaveAnnotation, pageNumber]);
+
+  const persistInk = useCallback(() => {
+    dirtyInkRef.current = true;
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      flushPersistInk();
+    }, 1800);
+  }, [flushPersistInk]);
+
+  useEffect(() => {
+    return () => {
+      if (dirtyInkRef.current) {
+        flushPersistInk();
+      } else if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+    };
+  }, [flushPersistInk]);
 
   const notifyHandles = useCallback(() => {
     onActivatePage(pageNumber, {
@@ -182,19 +242,20 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
       },
       downloadPage: () => {
         const drawCanvas = drawCanvasRef.current;
+        const pdfCanvas = pdfCanvasRef.current;
         if (!drawCanvas) return;
         sound.playSuccess();
         const exportCanvas = document.createElement('canvas');
-        exportCanvas.width = drawCanvas.width;
-        exportCanvas.height = drawCanvas.height;
+        exportCanvas.width = Math.max(drawCanvas.width, pdfCanvas?.width || 0);
+        exportCanvas.height = Math.max(drawCanvas.height, pdfCanvas?.height || 0);
         const ctx = exportCanvas.getContext('2d');
         if (!ctx) return;
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
-        if (pageImgRef.current && pageImgRef.current.complete) {
-          ctx.drawImage(pageImgRef.current, 0, 0, exportCanvas.width, exportCanvas.height);
+        if (pdfCanvas && pdfCanvas.width > 0 && pdfCanvas.height > 0) {
+          ctx.drawImage(pdfCanvas, 0, 0, exportCanvas.width, exportCanvas.height);
         }
-        ctx.drawImage(drawCanvas, 0, 0);
+        ctx.drawImage(drawCanvas, 0, 0, exportCanvas.width, exportCanvas.height);
         const link = document.createElement('a');
         link.download = `${bookTitle}_صفحة_${pageNumber}.png`;
         link.href = exportCanvas.toDataURL('image/png');
@@ -234,7 +295,7 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
     [notifyHandles, persistInk]
   );
 
-  // Lazy visibility + active scroll tracking via IntersectionObserver
+  // Windowed visibility observer: loads pages near viewport and unloads distant pages to keep RAM light
   useEffect(() => {
     const el = pageBoxRef.current;
     if (!el) return;
@@ -242,14 +303,12 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
     const preloadObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setIsNearViewport(true);
-          }
+          setIsNearViewport(entry.isIntersecting);
         }
       },
       {
         root: scrollRootRef.current,
-        rootMargin: '1100px 0px',
+        rootMargin: '850px 0px',
       }
     );
     preloadObserver.observe(el);
@@ -275,118 +334,150 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
     };
   }, [pageNumber, scrollRootRef, onVisiblePageChange]);
 
-  // Render PDF page cleanly onto isolated offscreen canvas (exact 1:1 pixel viewport, zero transform distortion)
+  const shouldShowContent = isNearViewport || isPriorityPage;
+
+  // Render PDF page directly onto visible <canvas> via priority queue (zero slow PNG encode/decode)
   useEffect(() => {
-    if (!isNearViewport) return;
+    if (!shouldShowContent) {
+      // Save any pending ink & free offscreen GPU memory when scrolled far away
+      if (dirtyInkRef.current) {
+        flushPersistInk();
+      }
+      if (pdfCanvasRef.current && pdfCanvasRef.current.width > 0) {
+        pdfCanvasRef.current.width = 0;
+        pdfCanvasRef.current.height = 0;
+      }
+      if (drawCanvasRef.current && drawCanvasRef.current.width > 0) {
+        drawCanvasRef.current.width = 0;
+        drawCanvasRef.current.height = 0;
+      }
+      if (laserCanvasRef.current && laserCanvasRef.current.width > 0) {
+        laserCanvasRef.current.width = 0;
+        laserCanvasRef.current.height = 0;
+      }
+      historyRef.current = [];
+      historyIndexRef.current = -1;
+      setHasRenderedPage(false);
+      setIsRendering(false);
+      return;
+    }
 
     let cancelled = false;
     const mySeq = ++renderSeqRef.current;
     let activeTask: pdfjsLib.RenderTask | null = null;
+    const containerBaseWidth = computeBaseWidth();
+    const cacheKey = `${materialId}::${pageNumber}::${zoom}::${containerBaseWidth}`;
 
-    const renderPage = async () => {
-      setIsRendering(true);
+    const syncOverlayCanvases = (cssW: number, cssH: number) => {
+      if (cancelled || renderSeqRef.current !== mySeq) return;
+      const drawCanvas = drawCanvasRef.current;
+      const laserCanvas = laserCanvasRef.current;
+      if (!drawCanvas || !laserCanvas) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      dprRef.current = dpr;
+      drawCanvas.width = Math.max(1, Math.floor(cssW * dpr));
+      drawCanvas.height = Math.max(1, Math.floor(cssH * dpr));
+      laserCanvas.width = Math.max(1, Math.floor(cssW * dpr));
+      laserCanvas.height = Math.max(1, Math.floor(cssH * dpr));
+
+      const dCtx = drawCanvas.getContext('2d', { alpha: true });
+      const lCtx = laserCanvas.getContext('2d', { alpha: true });
+      drawCtxRef.current = dCtx;
+      laserCtxRef.current = lCtx;
+      if (lCtx) lCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      historyRef.current = [];
+      historyIndexRef.current = -1;
+
+      const inkToRestore = latestInkRef.current || initialAnnotationDataUrl;
+      if (dCtx) {
+        dCtx.setTransform(1, 0, 0, 1, 0, 0);
+        dCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+        if (inkToRestore) {
+          const img = new Image();
+          img.onload = () => {
+            if (cancelled) return;
+            dCtx.setTransform(1, 0, 0, 1, 0, 0);
+            dCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+            dCtx.drawImage(img, 0, 0, drawCanvas.width, drawCanvas.height);
+            dCtx.setTransform(dprRef.current, 0, 0, dprRef.current, 0, 0);
+            pushSnapshot(false);
+          };
+          img.onerror = () => {
+            dCtx.setTransform(dprRef.current, 0, 0, dprRef.current, 0, 0);
+            pushSnapshot(false);
+          };
+          img.src = inkToRestore;
+        } else {
+          dCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          pushSnapshot(false);
+        }
+      }
+    };
+
+    // 1. Instant LRU bitmap cache hit (0ms)
+    const cached = getCachedRenderedPage(cacheKey);
+    if (cached && pdfCanvasRef.current) {
+      const pdfCanvas = pdfCanvasRef.current;
+      pdfCanvas.width = cached.canvas.width;
+      pdfCanvas.height = cached.canvas.height;
+      const pCtx = pdfCanvas.getContext('2d', { alpha: false });
+      if (pCtx) {
+        pCtx.drawImage(cached.canvas, 0, 0);
+        setPageDims({ width: cached.cssW, height: cached.cssH });
+        setHasRenderedPage(true);
+        setIsRendering(false);
+        requestAnimationFrame(() => syncOverlayCanvases(cached.cssW, cached.cssH));
+        return;
+      }
+    }
+
+    setIsRendering(true);
+    const jobId = `${materialId}-p-${pageNumber}`;
+    const scheduled = pdfRenderScheduler.schedule(jobId, pageNumber, async () => {
+      if (cancelled || renderSeqRef.current !== mySeq) return;
       try {
         const page = await pdf.getPage(pageNumber);
         if (cancelled || renderSeqRef.current !== mySeq) return;
 
-        // Calculate clean fit scale based on container width (~820px max) * zoom
         const unscaledViewport = page.getViewport({ scale: 1 });
-        const containerBaseWidth = Math.min(
-          860,
-          Math.max(320, (scrollRootRef.current?.clientWidth || 880) - 48)
-        );
         const fitScale = (containerBaseWidth / unscaledViewport.width) * zoom;
-        const outputScale = Math.min(window.devicePixelRatio || 1, 2);
+        const outputScale = Math.min(window.devicePixelRatio || 1, 1.75);
 
-        // Pass fitScale * outputScale directly into getViewport so pdf.js handles all transforms cleanly
         const renderViewport = page.getViewport({ scale: fitScale * outputScale });
         const pixelW = Math.max(1, Math.floor(renderViewport.width));
         const pixelH = Math.max(1, Math.floor(renderViewport.height));
         const cssW = Math.round(pixelW / outputScale);
         const cssH = Math.round(pixelH / outputScale);
 
-        const offscreen = document.createElement('canvas');
-        offscreen.width = pixelW;
-        offscreen.height = pixelH;
-        const offCtx = offscreen.getContext('2d');
-        if (!offCtx) return;
+        const pdfCanvas = pdfCanvasRef.current;
+        if (!pdfCanvas) return;
 
-        offCtx.setTransform(1, 0, 0, 1, 0, 0);
-        offCtx.fillStyle = '#FFFFFF';
-        offCtx.fillRect(0, 0, pixelW, pixelH);
+        pdfCanvas.width = pixelW;
+        pdfCanvas.height = pixelH;
+        const pCtx = pdfCanvas.getContext('2d', { alpha: false });
+        if (!pCtx) return;
+
+        pCtx.setTransform(1, 0, 0, 1, 0, 0);
+        pCtx.fillStyle = '#FFFFFF';
+        pCtx.fillRect(0, 0, pixelW, pixelH);
 
         activeTask = page.render({
-          canvasContext: offCtx,
+          canvasContext: pCtx,
           viewport: renderViewport,
-          canvas: offscreen,
+          canvas: pdfCanvas,
         });
         await activeTask.promise;
 
         if (cancelled || renderSeqRef.current !== mySeq) return;
 
-        const blob = await new Promise<Blob | null>((resolve) =>
-          offscreen.toBlob((b) => resolve(b), 'image/png')
-        );
-        if (!blob || cancelled || renderSeqRef.current !== mySeq) return;
-
-        const nextUrl = URL.createObjectURL(blob);
-        if (renderedUrlRef.current) {
-          URL.revokeObjectURL(renderedUrlRef.current);
-        }
-        renderedUrlRef.current = nextUrl;
-
+        setCachedRenderedPage(cacheKey, cssW, cssH, pdfCanvas);
         setPageDims({ width: cssW, height: cssH });
-        setRenderedPageUrl(nextUrl);
+        setHasRenderedPage(true);
         setIsRendering(false);
 
-        // Size & restore overlay drawing canvases in exact sync
-        requestAnimationFrame(() => {
-          if (cancelled || renderSeqRef.current !== mySeq) return;
-          const drawCanvas = drawCanvasRef.current;
-          const laserCanvas = laserCanvasRef.current;
-          if (!drawCanvas || !laserCanvas) return;
-
-          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-          dprRef.current = dpr;
-          drawCanvas.width = Math.max(1, Math.floor(cssW * dpr));
-          drawCanvas.height = Math.max(1, Math.floor(cssH * dpr));
-          laserCanvas.width = Math.max(1, Math.floor(cssW * dpr));
-          laserCanvas.height = Math.max(1, Math.floor(cssH * dpr));
-
-          const dCtx = drawCanvas.getContext('2d', { alpha: true });
-          const lCtx = laserCanvas.getContext('2d', { alpha: true });
-          drawCtxRef.current = dCtx;
-          laserCtxRef.current = lCtx;
-          if (lCtx) lCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-          historyRef.current = [];
-          historyIndexRef.current = -1;
-
-          const inkToRestore = latestInkRef.current || initialAnnotationDataUrl;
-          if (dCtx) {
-            dCtx.setTransform(1, 0, 0, 1, 0, 0);
-            dCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-            if (inkToRestore) {
-              const img = new Image();
-              img.onload = () => {
-                if (cancelled) return;
-                dCtx.setTransform(1, 0, 0, 1, 0, 0);
-                dCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-                dCtx.drawImage(img, 0, 0, drawCanvas.width, drawCanvas.height);
-                dCtx.setTransform(dprRef.current, 0, 0, dprRef.current, 0, 0);
-                pushSnapshot(false);
-              };
-              img.onerror = () => {
-                dCtx.setTransform(dprRef.current, 0, 0, dprRef.current, 0, 0);
-                pushSnapshot(false);
-              };
-              img.src = inkToRestore;
-            } else {
-              dCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-              pushSnapshot(false);
-            }
-          }
-        });
+        requestAnimationFrame(() => syncOverlayCanvases(cssW, cssH));
       } catch (err: unknown) {
         if (
           err &&
@@ -401,12 +492,11 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
           setIsRendering(false);
         }
       }
-    };
-
-    renderPage();
+    });
 
     return () => {
       cancelled = true;
+      scheduled.cancel();
       if (activeTask) {
         try {
           activeTask.cancel();
@@ -416,17 +506,7 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isNearViewport, pdf, pageNumber, zoom]);
-
-  // Revoke object URL on unmount
-  useEffect(() => {
-    return () => {
-      if (renderedUrlRef.current) {
-        URL.revokeObjectURL(renderedUrlRef.current);
-        renderedUrlRef.current = '';
-      }
-    };
-  }, []);
+  }, [shouldShowContent, materialId, pdf, pageNumber, zoom]);
 
   // On-demand Laser animation loop
   const stopLaserLoop = useCallback(() => {
@@ -670,6 +750,7 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
         pageBoxRef.current = el;
         registerPageElement(pageNumber, el);
       }}
+      style={{ contain: 'layout style' }}
       className="flex flex-col items-center shrink-0"
     >
       <div className="mb-1.5 text-xs font-black text-slate-500">
@@ -690,17 +771,16 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
             : 'cursor-crosshair'
         }`}
       >
-        {renderedPageUrl ? (
-          <img
-            ref={pageImgRef}
-            src={renderedPageUrl}
-            alt={`${bookTitle} - صفحة ${pageNumber}`}
-            draggable={false}
-            className="absolute inset-0 w-full h-full object-fill bg-white z-0 pointer-events-none select-none"
-          />
-        ) : (
+        <canvas
+          ref={pdfCanvasRef}
+          className={`absolute inset-0 w-full h-full bg-white z-0 pointer-events-none select-none ${
+            hasRenderedPage ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+
+        {!hasRenderedPage && (
           <div className="absolute inset-0 flex items-center justify-center bg-white text-slate-400 text-sm font-bold z-0">
-            {isRendering ? `جاري تحميل صفحة ${pageNumber}...` : `صفحة ${pageNumber}`}
+            {isRendering ? `جاري عرض صفحة ${pageNumber}...` : `صفحة ${pageNumber}`}
           </div>
         )}
 
@@ -733,3 +813,5 @@ export const PdfPageCanvasView: React.FC<PdfPageCanvasViewProps> = ({
     </div>
   );
 };
+
+export const PdfPageCanvasView = memo(PdfPageCanvasViewInner);

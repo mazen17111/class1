@@ -19,9 +19,13 @@ interface StoredAnnotationRecord {
   updatedAtMs: number;
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      dbPromise = null;
       reject(new Error('IndexedDB unavailable'));
       return;
     }
@@ -36,9 +40,23 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex('by_material', 'materialId', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Failed to open IndexedDB'));
+    };
   });
+  return dbPromise;
 }
 
 export async function saveLocalMaterialFile(
@@ -56,7 +74,6 @@ export async function saveLocalMaterialFile(
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (e) {
     console.warn('Could not save material file locally in IndexedDB:', e);
   }
@@ -73,7 +90,6 @@ export async function getLocalMaterialFile(
       req.onsuccess = () => resolve(req.result as StoredFileRecord | undefined);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     if (!res) return null;
     return { buffer: res.buffer, mimeType: res.mimeType };
   } catch {
@@ -90,7 +106,6 @@ export async function deleteLocalMaterialFile(id: string): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch {
     // ignore
   }
@@ -117,7 +132,6 @@ export async function saveLocalAnnotation(
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (e) {
     console.warn('Could not save annotation locally in IndexedDB:', e);
   }
@@ -135,7 +149,6 @@ export async function getLocalAnnotationsForMaterial(
       req.onsuccess = () => resolve((req.result as StoredAnnotationRecord[]) || []);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     const map: Record<number, string> = {};
     for (const r of records) {
       if (r.imageData) {
@@ -167,7 +180,6 @@ export async function deleteLocalAnnotationsForMaterial(materialId: string): Pro
         tx.onerror = () => reject(tx.error);
       });
     }
-    db.close();
   } catch {
     // ignore
   }

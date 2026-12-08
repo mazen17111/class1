@@ -1,19 +1,45 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { Navbar } from './components/Navbar';
 import { StudentSelector } from './components/StudentSelector';
-import { LetterPicker } from './components/LetterPicker';
-import { ActivitySetup } from './components/ActivitySetup';
-import { QuizEngine } from './components/QuizEngine';
-import { QuizResultModal } from './components/QuizResultModal';
-import { WordManagerModal } from './components/WordManagerModal';
-import { PresentationStudio } from './components/PresentationStudio';
-import { SmartWhiteboard } from './components/SmartWhiteboard';
-import { IssuedCertificatesView } from './components/IssuedCertificatesView';
-import { AdminControlModal } from './components/AdminControlModal';
-import { StudyMaterialsStudio } from './components/StudyMaterialsStudio';
-import { PresentationsLibraryView } from './components/PresentationsLibraryView';
-import { MyGamesStudio } from './components/MyGamesStudio';
 import { CERTIFICATE_THEMES } from './components/ChildCertificate';
+
+const loadLetterPicker = () =>
+  import('./components/LetterPicker').then((m) => ({ default: m.LetterPicker }));
+const loadActivitySetup = () =>
+  import('./components/ActivitySetup').then((m) => ({ default: m.ActivitySetup }));
+const loadQuizEngine = () =>
+  import('./components/QuizEngine').then((m) => ({ default: m.QuizEngine }));
+const loadQuizResultModal = () =>
+  import('./components/QuizResultModal').then((m) => ({ default: m.QuizResultModal }));
+const loadWordManagerModal = () =>
+  import('./components/WordManagerModal').then((m) => ({ default: m.WordManagerModal }));
+const loadPresentationStudio = () =>
+  import('./components/PresentationStudio').then((m) => ({ default: m.PresentationStudio }));
+const loadSmartWhiteboard = () =>
+  import('./components/SmartWhiteboard').then((m) => ({ default: m.SmartWhiteboard }));
+const loadIssuedCertificatesView = () =>
+  import('./components/IssuedCertificatesView').then((m) => ({ default: m.IssuedCertificatesView }));
+const loadAdminControlModal = () =>
+  import('./components/AdminControlModal').then((m) => ({ default: m.AdminControlModal }));
+const loadStudyMaterialsStudio = () =>
+  import('./components/StudyMaterialsStudio').then((m) => ({ default: m.StudyMaterialsStudio }));
+const loadPresentationsLibraryView = () =>
+  import('./components/PresentationsLibraryView').then((m) => ({ default: m.PresentationsLibraryView }));
+const loadMyGamesStudio = () =>
+  import('./components/MyGamesStudio').then((m) => ({ default: m.MyGamesStudio }));
+
+const LetterPicker = lazy(loadLetterPicker);
+const ActivitySetup = lazy(loadActivitySetup);
+const QuizEngine = lazy(loadQuizEngine);
+const QuizResultModal = lazy(loadQuizResultModal);
+const WordManagerModal = lazy(loadWordManagerModal);
+const PresentationStudio = lazy(loadPresentationStudio);
+const SmartWhiteboard = lazy(loadSmartWhiteboard);
+const IssuedCertificatesView = lazy(loadIssuedCertificatesView);
+const AdminControlModal = lazy(loadAdminControlModal);
+const StudyMaterialsStudio = lazy(loadStudyMaterialsStudio);
+const PresentationsLibraryView = lazy(loadPresentationsLibraryView);
+const MyGamesStudio = lazy(loadMyGamesStudio);
 import {
   FileText,
   Presentation,
@@ -297,8 +323,18 @@ export default function App() {
 
     initFirestore();
 
+    // Prefetch heavy studio modules in background idle time so clicking any section opens instantly
+    const prefetchStudios = () => {
+      void loadStudyMaterialsStudio();
+      void loadSmartWhiteboard();
+      void loadPresentationsLibraryView();
+      void loadMyGamesStudio();
+    };
+    const idleTimer = window.setTimeout(prefetchStudios, 1200);
+
     return () => {
       isMounted = false;
+      window.clearTimeout(idleTimer);
       if (unsubStudents) unsubStudents();
       if (unsubCerts) unsubCerts();
       if (unsubWords) unsubWords();
@@ -327,9 +363,13 @@ export default function App() {
     setStudents(updated);
     saveStudents(updated);
 
-    saveStudentToFirestore(newStudent).catch((e) =>
-      console.error('Failed to save student to Firebase:', e)
-    );
+    saveStudentToFirestore(newStudent).catch((e) => {
+      if (isQuotaExceededError(e) || isOfflineError(e)) {
+        console.warn('Student saved locally; Firebase sync paused.');
+      } else {
+        console.error('Failed to save student to Firebase:', e);
+      }
+    });
   };
 
   const handleRemoveStudent = async (id: string): Promise<boolean> => {
@@ -371,9 +411,13 @@ export default function App() {
     const updated = saveCustomWord(newWord);
     setWords(updated);
 
-    saveCustomWordToFirestore(newWord).catch((e) =>
-      console.error('Failed to save word to Firebase:', e)
-    );
+    saveCustomWordToFirestore(newWord).catch((e) => {
+      if (isQuotaExceededError(e) || isOfflineError(e)) {
+        console.warn('Custom word saved locally; Firebase sync paused.');
+      } else {
+        console.error('Failed to save word to Firebase:', e);
+      }
+    });
   };
 
   const handleDeleteWord = async (id: string): Promise<boolean> => {
@@ -398,9 +442,13 @@ export default function App() {
     if (certId === activeCertificateId) {
       setActiveCertificateThemeId(themeId);
     }
-    updateCertificateThemeInFirestore(certId, themeId).catch((e) =>
-      console.error('Failed to update certificate theme in Firebase:', e)
-    );
+    updateCertificateThemeInFirestore(certId, themeId).catch((e) => {
+      if (isQuotaExceededError(e) || isOfflineError(e)) {
+        console.warn('Certificate theme updated locally; Firebase sync paused.');
+      } else {
+        console.error('Failed to update certificate theme in Firebase:', e);
+      }
+    });
   };
 
   const handleDeleteCertificate = async (certId: string): Promise<boolean> => {
@@ -511,9 +559,13 @@ export default function App() {
       setActiveCertificateThemeId(chosenThemeId);
       setIssuedCertificates(upsertCertificateLocal(newCert));
 
-      saveCertificateToFirestore(newCert).catch((e) =>
-        console.error('Failed to archive certificate in Firebase:', e)
-      );
+      saveCertificateToFirestore(newCert).catch((e) => {
+        if (isQuotaExceededError(e) || isOfflineError(e)) {
+          console.warn('Certificate archived locally; Firebase sync paused.');
+        } else {
+          console.error('Failed to archive certificate in Firebase:', e);
+        }
+      });
     }
 
     setStage('quiz_result');
@@ -607,9 +659,13 @@ export default function App() {
 
   const handleSaveWhiteboardDrawing = (dataUrl: string | null) => {
     setWhiteboardDrawingUrl(dataUrl);
-    saveWhiteboardDrawingToFirestore(dataUrl).catch((e) =>
-      console.error('Failed to persist whiteboard drawing to Firebase:', e)
-    );
+    saveWhiteboardDrawingToFirestore(dataUrl).catch((e) => {
+      if (isQuotaExceededError(e) || isOfflineError(e)) {
+        console.warn('Whiteboard drawing saved locally; Firebase sync paused.');
+      } else {
+        console.error('Failed to persist whiteboard drawing to Firebase:', e);
+      }
+    });
   };
 
   const handleSaveClassroomGame = async (updatedGame: ClassroomGame) => {
@@ -738,6 +794,7 @@ export default function App() {
             <button
               id="btn-open-smart-whiteboard"
               type="button"
+              onMouseEnter={() => void loadSmartWhiteboard()}
               onClick={() => {
                 sound.playClick();
                 setStage('whiteboard');
@@ -832,6 +889,7 @@ export default function App() {
             id="btn-open-presentations-library"
             role="button"
             tabIndex={0}
+            onMouseEnter={() => void loadPresentationsLibraryView()}
             onClick={() => {
               sound.playClick();
               setOpenExternalPptxModal(false);
@@ -895,6 +953,7 @@ export default function App() {
             id="card-study-materials"
             role="button"
             tabIndex={0}
+            onMouseEnter={() => void loadStudyMaterialsStudio()}
             onClick={() => {
               sound.playClick();
               setOpenAddMaterialModal(false);
@@ -956,6 +1015,7 @@ export default function App() {
             id="card-my-games"
             role="button"
             tabIndex={0}
+            onMouseEnter={() => void loadMyGamesStudio()}
             onClick={() => {
               sound.playClick();
               setLaunchGameId(null);
@@ -1014,6 +1074,13 @@ export default function App() {
 
       {/* Main View Area */}
       <main className="flex-1 pb-16">
+        <Suspense
+          fallback={
+            <div className="py-20 text-center text-slate-600 font-black text-base">
+              جاري التحميل...
+            </div>
+          }
+        >
         {/* Smart Whiteboard Studio */}
         {stage === 'whiteboard' && (
           <SmartWhiteboard
@@ -1166,28 +1233,45 @@ export default function App() {
             onChangeLetter={handleBackToLetters}
           />
         )}
+        </Suspense>
       </main>
 
       {/* Word & Image Database Management Modal */}
-      <WordManagerModal
-        isOpen={isWordManagerOpen}
-        onClose={() => setIsWordManagerOpen(false)}
-        words={words}
-        onAddWord={handleAddWord}
-        onDeleteWord={handleDeleteWord}
-      />
+      {isWordManagerOpen && (
+        <Suspense fallback={null}>
+          <WordManagerModal
+            isOpen={isWordManagerOpen}
+            onClose={() => setIsWordManagerOpen(false)}
+            words={words}
+            onAddWord={handleAddWord}
+            onDeleteWord={handleDeleteWord}
+          />
+        </Suspense>
+      )}
 
       {/* Secret Teacher Control Panel (Opened by clicking Firebase badge 10 times; closed only via X) */}
-      <AdminControlModal
-        isOpen={isAdminControlOpen}
-        onClose={() => setIsAdminControlOpen(false)}
-        currentSettings={brandSettings}
-        onSaveSettings={async (newSettings) => {
-          setBrandSettings(newSettings);
-          saveBrandSettingsLocal(newSettings);
-          await saveBrandSettingsToFirestore(newSettings);
-        }}
-      />
+      {isAdminControlOpen && (
+        <Suspense fallback={null}>
+          <AdminControlModal
+            isOpen={isAdminControlOpen}
+            onClose={() => setIsAdminControlOpen(false)}
+            currentSettings={brandSettings}
+            onSaveSettings={async (newSettings) => {
+              setBrandSettings(newSettings);
+              saveBrandSettingsLocal(newSettings);
+              try {
+                await saveBrandSettingsToFirestore(newSettings);
+              } catch (e) {
+                if (isQuotaExceededError(e) || isOfflineError(e)) {
+                  console.warn('Brand settings saved locally; Firebase sync paused.');
+                } else {
+                  throw e;
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Footer */}
       <footer className="py-5 text-center text-xs text-slate-500 border-t border-slate-200/80 bg-white">

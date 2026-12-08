@@ -101,6 +101,84 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+const WRITE_QUOTA_PAUSE_KEY = 'wael_firestore_write_quota_pause_v1';
+const WRITE_QUOTA_PAUSE_TTL_MS = 30 * 60 * 1000; // 30 min cooldown within the same Pacific day
+let inMemoryWriteQuotaDay: string | null = null;
+let inMemoryWriteQuotaUntil = 0;
+
+function getPacificDayKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+export function isWriteQuotaPaused(): boolean {
+  const today = getPacificDayKey();
+  const now = Date.now();
+  if (inMemoryWriteQuotaDay === today && now < inMemoryWriteQuotaUntil) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = window.localStorage.getItem(WRITE_QUOTA_PAUSE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { day?: string; until?: number };
+        if (parsed.day === today && typeof parsed.until === 'number' && now < parsed.until) {
+          inMemoryWriteQuotaDay = today;
+          inMemoryWriteQuotaUntil = parsed.until;
+          return true;
+        }
+        window.localStorage.removeItem(WRITE_QUOTA_PAUSE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return false;
+}
+
+export function markWriteQuotaExceeded(error?: unknown): void {
+  const today = getPacificDayKey();
+  const until = Date.now() + WRITE_QUOTA_PAUSE_TTL_MS;
+  const alreadyPaused = inMemoryWriteQuotaDay === today && Date.now() < inMemoryWriteQuotaUntil;
+  inMemoryWriteQuotaDay = today;
+  inMemoryWriteQuotaUntil = until;
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(
+        WRITE_QUOTA_PAUSE_KEY,
+        JSON.stringify({ day: today, until })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!alreadyPaused) {
+    const detail = error instanceof Error ? error.message : String(error ?? 'Quota exceeded');
+    console.warn(
+      'Firestore write quota reached. Switching cloud writes to local-first pause mode to avoid backend backoff:',
+      detail
+    );
+  }
+}
+
+function createWriteQuotaPausedError(): Error {
+  const err = new Error(
+    'Quota limit exceeded: Firestore free daily write units paused; saved locally.'
+  ) as Error & { code?: string };
+  err.code = 'resource-exhausted';
+  return err;
+}
+
 export function isQuotaExceededError(error: unknown): boolean {
   const code =
     typeof error === 'object' && error !== null && 'code' in error
@@ -132,6 +210,22 @@ export function isOfflineError(error: unknown): boolean {
     lower.includes('failed to fetch') ||
     lower.includes('network')
   );
+}
+
+function handleFirestoreWriteFailure(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  if (isQuotaExceededError(error)) {
+    markWriteQuotaExceeded(error);
+    throw error instanceof Error ? error : createWriteQuotaPausedError();
+  }
+  if (isOfflineError(error)) {
+    console.warn(`Firestore write paused while offline (${path || 'unknown'}); saved locally.`);
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+  handleFirestoreError(error, operationType, path);
 }
 
 // Validate Connection to Firestore on startup
@@ -168,7 +262,10 @@ async function withFirestoreRetry<T>(
   fn: () => Promise<T>,
   options: { maxAttempts?: number; retryPermissionDenied?: boolean } = {}
 ): Promise<T> {
-  const maxAttempts = options.maxAttempts ?? 4;
+  if (isWriteQuotaPaused()) {
+    throw createWriteQuotaPausedError();
+  }
+  const maxAttempts = options.maxAttempts ?? 3;
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
@@ -180,8 +277,8 @@ async function withFirestoreRetry<T>(
           ? String((err as { code?: unknown }).code || '')
           : '';
       const msg = err instanceof Error ? err.message : String(err);
-      const isQuotaError = isQuotaExceededError(err);
-      if (isQuotaError) {
+      if (isQuotaExceededError(err)) {
+        markWriteQuotaExceeded(err);
         throw err;
       }
       const isTransient =
@@ -192,7 +289,7 @@ async function withFirestoreRetry<T>(
         code === 'unknown' ||
         msg.includes('network') ||
         msg.includes('Failed to fetch') ||
-        (Boolean(options.retryPermissionDenied) && code === 'permission-denied' && attempt < 2);
+        (Boolean(options.retryPermissionDenied) && code === 'permission-denied' && attempt < 1);
 
       if (!isTransient || attempt === maxAttempts - 1) {
         throw err;
@@ -245,6 +342,7 @@ export function subscribeStudents(
 }
 
 export async function saveStudentToFirestore(student: Student): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(student.id);
   const path = `students/${id}`;
   const ref = doc(db, 'students', id);
@@ -270,17 +368,18 @@ export async function saveStudentToFirestore(student: Student): Promise<void> {
       }
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreWriteFailure(error, OperationType.WRITE, path);
   }
 }
 
 export async function deleteStudentFromFirestore(studentId: string): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(studentId);
   const path = `students/${id}`;
   try {
     await deleteDoc(doc(db, 'students', id));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreWriteFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -341,6 +440,7 @@ export function subscribeCertificates(
 }
 
 export async function saveCertificateToFirestore(cert: IssuedCertificate): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(cert.id);
   const path = `certificates/${id}`;
   const ref = doc(db, 'certificates', id);
@@ -375,7 +475,7 @@ export async function saveCertificateToFirestore(cert: IssuedCertificate): Promi
       }
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreWriteFailure(error, OperationType.WRITE, path);
   }
 }
 
@@ -383,6 +483,7 @@ export async function updateCertificateThemeInFirestore(
   certId: string,
   themeId: string
 ): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(certId);
   const path = `certificates/${id}`;
   const ref = doc(db, 'certificates', id);
@@ -393,17 +494,18 @@ export async function updateCertificateThemeInFirestore(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handleFirestoreWriteFailure(error, OperationType.UPDATE, path);
   }
 }
 
 export async function deleteCertificateFromFirestore(certId: string): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(certId);
   const path = `certificates/${id}`;
   try {
     await deleteDoc(doc(db, 'certificates', id));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreWriteFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -455,6 +557,7 @@ export function subscribeCustomWords(
 }
 
 export async function saveCustomWordToFirestore(word: WordItem): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(word.id);
   const path = `customWords/${id}`;
   const ref = doc(db, 'customWords', id);
@@ -477,17 +580,18 @@ export async function saveCustomWordToFirestore(word: WordItem): Promise<void> {
     }
     await setDoc(ref, payload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreWriteFailure(error, OperationType.CREATE, path);
   }
 }
 
 export async function deleteCustomWordFromFirestore(wordId: string): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(wordId);
   const path = `customWords/${id}`;
   try {
     await deleteDoc(doc(db, 'customWords', id));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreWriteFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -527,6 +631,7 @@ export function subscribeBrandSettings(
 }
 
 export async function saveBrandSettingsToFirestore(settings: BrandSettings): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const path = 'settings/branding';
   const ref = doc(db, 'settings', 'branding');
   const logoUrl = clampString(settings.logoUrl, 500000, '');
@@ -534,27 +639,15 @@ export async function saveBrandSettingsToFirestore(settings: BrandSettings): Pro
   const badgeColor = clampString(settings.badgeColor, 20, '#F97316') || '#F97316';
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists()) {
-        tx.set(ref, {
-          id: 'branding',
-          logoUrl,
-          badgeChar,
-          badgeColor,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        tx.update(ref, {
-          logoUrl,
-          badgeChar,
-          badgeColor,
-          updatedAt: serverTimestamp(),
-        });
-      }
+    await setDoc(ref, {
+      id: 'branding',
+      logoUrl,
+      badgeChar,
+      badgeColor,
+      updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreWriteFailure(error, OperationType.WRITE, path);
   }
 }
 
@@ -563,6 +656,134 @@ export async function saveBrandSettingsToFirestore(settings: BrandSettings): Pro
 // =========================================================================
 
 let initialSyncPromise: Promise<boolean> | null = null;
+let backgroundBackfillStarted = false;
+
+async function runBackgroundCloudBackfill(
+  localStudents: Student[],
+  localCertificates: IssuedCertificate[],
+  localCustomWords: WordItem[],
+  hasLocalStudentsSaved: boolean
+): Promise<void> {
+  if (isWriteQuotaPaused()) return;
+  try {
+    const localDecks = await getAllLocalPresentations().catch(() => []);
+    const localGames = Object.values(loadLocalClassroomGames());
+    const localMaterials = loadLocalStudyMaterialsMeta();
+    const customWordsOnly = localCustomWords.filter((w) => w.isCustom);
+
+    const needsStudentCheck = !hasLocalStudentsSaved || localStudents.length > 0;
+    const needsCertCheck = localCertificates.length > 0;
+    const needsWordCheck = customWordsOnly.length > 0;
+    const needsDeckCheck = localDecks.some((d) => d.slides && d.slides.length > 0);
+    const needsGameCheck = localGames.length > 0;
+    const needsMatCheck = localMaterials.length > 0;
+
+    if (
+      !needsStudentCheck &&
+      !needsCertCheck &&
+      !needsWordCheck &&
+      !needsDeckCheck &&
+      !needsGameCheck &&
+      !needsMatCheck
+    ) {
+      return;
+    }
+
+    const [stuSnap, certSnap, wordSnap, matSnap, presSnap, gameSnap] = await Promise.all([
+      needsStudentCheck ? getDocs(collection(db, 'students')) : Promise.resolve(null),
+      needsCertCheck ? getDocs(collection(db, 'certificates')) : Promise.resolve(null),
+      needsWordCheck ? getDocs(collection(db, 'customWords')) : Promise.resolve(null),
+      needsMatCheck ? getDocs(collection(db, 'studyMaterials')) : Promise.resolve(null),
+      needsDeckCheck ? getDocs(collection(db, 'presentations')) : Promise.resolve(null),
+      needsGameCheck ? getDocs(collection(db, 'customGames')) : Promise.resolve(null),
+    ]);
+
+    if (isWriteQuotaPaused()) return;
+
+    // Seed students only if Firestore is empty (first-time setup)
+    if (stuSnap && stuSnap.empty && (!hasLocalStudentsSaved || localStudents.length > 0)) {
+      const remoteStudentIds = new Set(stuSnap.docs.map((d) => d.id));
+      const remoteStudentNames = new Set(
+        stuSnap.docs.map((d) => String(d.data().name || '').trim())
+      );
+      for (const st of localStudents) {
+        if (isWriteQuotaPaused()) return;
+        const id = sanitizeDocId(st.id);
+        const cleanName = st.name.trim();
+        if (!cleanName) continue;
+        if (!remoteStudentIds.has(id) && !remoteStudentNames.has(cleanName)) {
+          await saveStudentToFirestore({ ...st, id });
+        }
+      }
+    }
+
+    if (certSnap) {
+      const remoteCertIds = new Set(certSnap.docs.map((d) => d.id));
+      for (const cert of localCertificates) {
+        if (isWriteQuotaPaused()) return;
+        const id = sanitizeDocId(cert.id);
+        if (!remoteCertIds.has(id)) {
+          await saveCertificateToFirestore({ ...cert, id });
+        }
+      }
+    }
+
+    if (wordSnap) {
+      const remoteWordIds = new Set(wordSnap.docs.map((d) => d.id));
+      for (const word of customWordsOnly) {
+        if (isWriteQuotaPaused()) return;
+        const id = sanitizeDocId(word.id);
+        if (!remoteWordIds.has(id)) {
+          await saveCustomWordToFirestore({ ...word, id });
+        }
+      }
+    }
+
+    // Backfill lightweight presentation decks missing from Firestore
+    if (presSnap) {
+      const remotePresIds = new Set(presSnap.docs.map((d) => d.id));
+      for (const deck of localDecks) {
+        if (isWriteQuotaPaused()) return;
+        const id = sanitizeDocId(deck.id);
+        if (!remotePresIds.has(id) && deck.slides && deck.slides.length > 0) {
+          await savePresentationToFirestore({ ...deck, id });
+        }
+      }
+    }
+
+    // Backfill locally-saved custom games missing from Firestore
+    if (gameSnap) {
+      const remoteGameIds = new Set(gameSnap.docs.map((d) => d.id));
+      for (const g of localGames) {
+        if (isWriteQuotaPaused()) return;
+        const id = sanitizeDocId(g.id);
+        if (!remoteGameIds.has(id)) {
+          await saveClassroomGameToFirestore({ ...g, id });
+        }
+      }
+    }
+
+    // Backfill lightweight study material metadata only (never auto-upload multi-megabyte chunks on startup)
+    if (matSnap) {
+      const remoteMatIds = new Set(matSnap.docs.map((d) => d.id));
+      for (const localMat of localMaterials) {
+        if (isWriteQuotaPaused()) return;
+        const matId = sanitizeDocId(localMat.id);
+        if (!remoteMatIds.has(matId)) {
+          await saveStudyMaterialToFirestore({ ...localMat, id: matId });
+          remoteMatIds.add(matId);
+        }
+      }
+    }
+  } catch (error) {
+    if (isQuotaExceededError(error) || isOfflineError(error)) {
+      if (isQuotaExceededError(error)) markWriteQuotaExceeded(error);
+      console.warn('Firestore background sync paused (offline or free daily quota reached); local storage active.');
+      return;
+    }
+    console.warn('Background Firestore sync skipped:', error);
+  }
+}
 
 export function syncLocalDataToFirestore(
   localStudents: Student[],
@@ -577,121 +798,22 @@ export function syncLocalDataToFirestore(
       const online = await testConnection();
       if (!online) return false;
 
-      const [stuSnap, certSnap, wordSnap, matSnap, presSnap, gameSnap] = await Promise.all([
-        getDocs(collection(db, 'students')),
-        getDocs(collection(db, 'certificates')),
-        getDocs(collection(db, 'customWords')),
-        getDocs(collection(db, 'studyMaterials')),
-        getDocs(collection(db, 'presentations')),
-        getDocs(collection(db, 'customGames')),
-      ]);
-
-      const remoteStudentIds = new Set(stuSnap.docs.map((d) => d.id));
-      const remoteStudentNames = new Set(
-        stuSnap.docs.map((d) => String(d.data().name || '').trim())
-      );
-      const remoteCertIds = new Set(certSnap.docs.map((d) => d.id));
-      const remoteWordIds = new Set(wordSnap.docs.map((d) => d.id));
-      const remotePresIds = new Set(presSnap.docs.map((d) => d.id));
-      const remoteGameIds = new Set(gameSnap.docs.map((d) => d.id));
-
-      // Seed students only if Firestore is empty (first-time setup)
-      if (stuSnap.empty && (!hasLocalStudentsSaved || localStudents.length > 0)) {
-        for (const st of localStudents) {
-          const id = sanitizeDocId(st.id);
-          const cleanName = st.name.trim();
-          if (!cleanName) continue;
-          if (!remoteStudentIds.has(id) && !remoteStudentNames.has(cleanName)) {
-            await saveStudentToFirestore({ ...st, id });
-          }
+      if (!backgroundBackfillStarted) {
+        backgroundBackfillStarted = true;
+        const scheduleBackfill = () => {
+          void runBackgroundCloudBackfill(
+            localStudents,
+            localCertificates,
+            localCustomWords,
+            hasLocalStudentsSaved
+          );
+        };
+        if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+          (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number })
+            .requestIdleCallback(scheduleBackfill, { timeout: 1500 });
+        } else {
+          setTimeout(scheduleBackfill, 800);
         }
-      }
-
-      for (const cert of localCertificates) {
-        const id = sanitizeDocId(cert.id);
-        if (!remoteCertIds.has(id)) {
-          await saveCertificateToFirestore({ ...cert, id });
-        }
-      }
-
-      for (const word of localCustomWords) {
-        if (!word.isCustom) continue;
-        const id = sanitizeDocId(word.id);
-        if (!remoteWordIds.has(id)) {
-          await saveCustomWordToFirestore({ ...word, id });
-        }
-      }
-
-      // Backfill any locally-saved PowerPoint decks missing from Firestore
-      try {
-        const localDecks = await getAllLocalPresentations();
-        for (const deck of localDecks) {
-          const id = sanitizeDocId(deck.id);
-          if (!remotePresIds.has(id) && deck.slides && deck.slides.length > 0) {
-            await savePresentationToFirestore({ ...deck, id }).catch((e) =>
-              console.warn('Backfill presentation skipped:', e)
-            );
-          }
-        }
-      } catch (e) {
-        console.warn('Local presentations sync check skipped:', e);
-      }
-
-      // Backfill any locally-saved custom games missing from Firestore
-      try {
-        const localGames = Object.values(loadLocalClassroomGames());
-        for (const g of localGames) {
-          const id = sanitizeDocId(g.id);
-          if (!remoteGameIds.has(id)) {
-            await saveClassroomGameToFirestore({ ...g, id }).catch((e) =>
-              console.warn('Backfill game skipped:', e)
-            );
-          }
-        }
-      } catch (e) {
-        console.warn('Local custom games sync check skipped:', e);
-      }
-
-      // Backfill any locally-saved study materials & binary chunks that were queued offline / during quota limit
-      try {
-        const remoteMatIds = new Set(matSnap.docs.map((d) => d.id));
-        const localMaterials = loadLocalStudyMaterialsMeta();
-        for (const localMat of localMaterials) {
-          const matId = sanitizeDocId(localMat.id);
-          if (!remoteMatIds.has(matId)) {
-            await saveStudyMaterialToFirestore({ ...localMat, id: matId });
-            remoteMatIds.add(matId);
-            if (localMat.sourceType !== 'url') {
-              const localFile = await getLocalMaterialFile(matId);
-              if (localFile && localFile.buffer.byteLength > 0) {
-                await uploadStudyMaterialChunksToFirestore(
-                  matId,
-                  localFile.buffer,
-                  localFile.mimeType || 'application/pdf'
-                );
-              }
-            }
-          }
-        }
-
-        for (const matDoc of matSnap.docs) {
-          const matId = matDoc.id;
-          const d = matDoc.data();
-          if (d.sourceType === 'url') continue;
-          if (isMaterialChunksMarkedSynced(matId)) continue;
-          const localFile = await getLocalMaterialFile(matId);
-          if (!localFile || localFile.buffer.byteLength === 0) continue;
-          const hasChunks = await hasStudyMaterialChunksInFirestore(matId);
-          if (!hasChunks) {
-            await uploadStudyMaterialChunksToFirestore(
-              matId,
-              localFile.buffer,
-              localFile.mimeType || 'application/pdf'
-            ).catch((e) => console.warn('Background material chunk backfill deferred:', e));
-          }
-        }
-      } catch (e) {
-        console.warn('Material chunks backfill check skipped:', e);
       }
 
       return true;
@@ -757,6 +879,7 @@ export function subscribeStudyMaterials(
 }
 
 export async function saveStudyMaterialToFirestore(material: StudyMaterial): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(material.id);
   const path = `studyMaterials/${id}`;
   const ref = doc(db, 'studyMaterials', id);
@@ -800,7 +923,7 @@ export async function saveStudyMaterialToFirestore(material: StudyMaterial): Pro
       })
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreWriteFailure(error, OperationType.WRITE, path);
   }
 }
 
@@ -808,6 +931,7 @@ export async function updateStudyMaterialProgressInFirestore(
   materialId: string,
   patch: { lastPage?: number; pageCount?: number; title?: string }
 ): Promise<void> {
+  if (isWriteQuotaPaused()) return;
   const id = sanitizeDocId(materialId);
   const path = `studyMaterials/${id}`;
   const ref = doc(db, 'studyMaterials', id);
@@ -827,6 +951,11 @@ export async function updateStudyMaterialProgressInFirestore(
     }
     await updateDoc(ref, payload);
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markWriteQuotaExceeded(error);
+      return;
+    }
+    if (isOfflineError(error)) return;
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -883,6 +1012,9 @@ export function uploadStudyMaterialChunksToFirestore(
   mimeType: string,
   onProgress?: (current: number, total: number) => void
 ): Promise<void> {
+  if (isWriteQuotaPaused()) {
+    return Promise.reject(createWriteQuotaPausedError());
+  }
   const id = sanitizeDocId(materialId);
   const existingTask = inFlightMaterialUploads.get(id);
   if (existingTask) {
@@ -904,11 +1036,12 @@ export function uploadStudyMaterialChunksToFirestore(
 
     try {
       let completedCount = 0;
-      const concurrency = 4;
+      const concurrency = 2;
       let nextIndex = 0;
+      let abortedError: unknown = null;
 
       const worker = async () => {
-        while (nextIndex < totalChunks) {
+        while (nextIndex < totalChunks && !abortedError && !isWriteQuotaPaused()) {
           const i = nextIndex++;
           const startByte = i * RAW_MATERIAL_CHUNK_BYTES;
           const endByte = Math.min(bytes.byteLength, startByte + RAW_MATERIAL_CHUNK_BYTES);
@@ -918,19 +1051,27 @@ export function uploadStudyMaterialChunksToFirestore(
           const chunkKey = `c_${i}`;
           const chunkRef = doc(db, 'studyMaterials', id, 'chunks', chunkKey);
 
-          await withFirestoreRetry(
-            () =>
-              setDoc(chunkRef, {
-                id: chunkKey,
-                materialId: id,
-                chunkIndex: i,
-                totalChunks,
-                mimeType: cleanMime,
-                data: segment,
-                updatedAt: serverTimestamp(),
-              }),
-            { maxAttempts: 4, retryPermissionDenied: true }
-          );
+          try {
+            await withFirestoreRetry(
+              () =>
+                setDoc(chunkRef, {
+                  id: chunkKey,
+                  materialId: id,
+                  chunkIndex: i,
+                  totalChunks,
+                  mimeType: cleanMime,
+                  data: segment,
+                  updatedAt: serverTimestamp(),
+                }),
+              { maxAttempts: 3, retryPermissionDenied: false }
+            );
+          } catch (chunkErr) {
+            abortedError = chunkErr;
+            if (isQuotaExceededError(chunkErr)) {
+              markWriteQuotaExceeded(chunkErr);
+            }
+            throw chunkErr;
+          }
 
           completedCount += 1;
           onProgress?.(completedCount, totalChunks);
@@ -939,9 +1080,10 @@ export function uploadStudyMaterialChunksToFirestore(
 
       const workerCount = Math.min(concurrency, totalChunks);
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (abortedError) throw abortedError;
       markMaterialChunksSynced(id, true);
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+      handleFirestoreWriteFailure(error, OperationType.WRITE, path);
     }
   })().finally(() => {
     inFlightMaterialUploads.delete(id);
@@ -1014,6 +1156,7 @@ export async function fetchStudyMaterialFileFromFirestore(
 }
 
 export async function deleteStudyMaterialFromFirestore(materialId: string): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(materialId);
   const path = `studyMaterials/${id}`;
   try {
@@ -1022,16 +1165,18 @@ export async function deleteStudyMaterialFromFirestore(materialId: string): Prom
       getDocs(collection(db, 'studyMaterials', id, 'chunks')),
     ]);
     for (const d of annSnap.docs) {
+      if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
       await deleteDoc(doc(db, 'studyMaterials', id, 'annotations', d.id));
     }
     for (const c of chunkSnap.docs) {
+      if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
       await deleteDoc(doc(db, 'studyMaterials', id, 'chunks', c.id));
     }
     await deleteDoc(doc(db, 'studyMaterials', id));
     markMaterialChunksSynced(id, false);
     removeLocalStudyMaterialMeta(id);
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreWriteFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -1066,6 +1211,7 @@ export async function saveMaterialAnnotationToFirestore(
   pageNumber: number,
   imageData: string
 ): Promise<void> {
+  if (isWriteQuotaPaused()) return;
   const id = sanitizeDocId(materialId);
   const cleanPage = Math.max(1, Math.min(5000, Math.round(pageNumber)));
   const pageKey = `p_${cleanPage}`;
@@ -1078,24 +1224,19 @@ export async function saveMaterialAnnotationToFirestore(
   }
 
   try {
-    await runTransaction(db, async (tx) => {
-      const existingSnap = await tx.get(ref);
-      if (!existingSnap.exists()) {
-        tx.set(ref, {
-          id: pageKey,
-          materialId: id,
-          pageNumber: cleanPage,
-          imageData,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        tx.update(ref, {
-          imageData,
-          updatedAt: serverTimestamp(),
-        });
-      }
+    await setDoc(ref, {
+      id: pageKey,
+      materialId: id,
+      pageNumber: cleanPage,
+      imageData,
+      updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markWriteQuotaExceeded(error);
+      return;
+    }
+    if (isOfflineError(error)) return;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -1315,6 +1456,7 @@ export async function fetchPresentationSlidesFromFirestore(
 export async function savePresentationToFirestore(
   presentation: SavedPresentation
 ): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(presentation.id);
   const path = `presentations/${id}`;
   const ref = doc(db, 'presentations', id);
@@ -1399,7 +1541,7 @@ export async function savePresentationToFirestore(
       })
     );
 
-    // Save each slide in ordered subcollection docs s_0..s_{N-1} concurrently with retries
+    // Save each slide in ordered subcollection docs s_0..s_{N-1} concurrently with retries & quota abort
     const existingSlidesSnap = await getDocs(collection(db, 'presentations', id, 'slides'));
     const totalSlides = Math.min(250, presentation.slides.length);
     const keepKeys = new Set<string>();
@@ -1408,24 +1550,33 @@ export async function savePresentationToFirestore(
     }
 
     let nextSlideIdx = 0;
-    const slideConcurrency = 4;
+    const slideConcurrency = 2;
+    let slideAbortedError: unknown = null;
     const slideWorker = async () => {
-      while (nextSlideIdx < totalSlides) {
+      while (nextSlideIdx < totalSlides && !slideAbortedError && !isWriteQuotaPaused()) {
         const i = nextSlideIdx++;
         const slideKey = `s_${i}`;
         const slideRef = doc(db, 'presentations', id, 'slides', slideKey);
         const safeSlideData = await sanitizeSlideForFirestore(presentation.slides[i]);
-        await withFirestoreRetry(
-          () =>
-            setDoc(slideRef, {
-              id: slideKey,
-              presentationId: id,
-              slideIndex: i,
-              slideData: safeSlideData,
-              updatedAt: serverTimestamp(),
-            }),
-          { maxAttempts: 4, retryPermissionDenied: true }
-        );
+        try {
+          await withFirestoreRetry(
+            () =>
+              setDoc(slideRef, {
+                id: slideKey,
+                presentationId: id,
+                slideIndex: i,
+                slideData: safeSlideData,
+                updatedAt: serverTimestamp(),
+              }),
+            { maxAttempts: 3, retryPermissionDenied: false }
+          );
+        } catch (slideErr) {
+          slideAbortedError = slideErr;
+          if (isQuotaExceededError(slideErr)) {
+            markWriteQuotaExceeded(slideErr);
+          }
+          throw slideErr;
+        }
       }
     };
 
@@ -1433,20 +1584,23 @@ export async function savePresentationToFirestore(
       await Promise.all(
         Array.from({ length: Math.min(slideConcurrency, totalSlides) }, () => slideWorker())
       );
+      if (slideAbortedError) throw slideAbortedError;
     }
 
     // Remove stale trailing slides when deck shrinks
     for (const d of existingSlidesSnap.docs) {
       if (!keepKeys.has(d.id)) {
+        if (isWriteQuotaPaused()) break;
         await deleteDoc(doc(db, 'presentations', id, 'slides', d.id));
       }
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreWriteFailure(error, OperationType.WRITE, path);
   }
 }
 
 export async function deletePresentationFromFirestore(presentationId: string): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(presentationId);
   const path = `presentations/${id}`;
   try {
@@ -1455,14 +1609,16 @@ export async function deletePresentationFromFirestore(presentationId: string): P
       getDocs(collection(db, 'presentations', id, 'annotations')),
     ]);
     for (const d of slidesSnap.docs) {
+      if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
       await deleteDoc(doc(db, 'presentations', id, 'slides', d.id));
     }
     for (const d of annsSnap.docs) {
+      if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
       await deleteDoc(doc(db, 'presentations', id, 'annotations', d.id));
     }
     await deleteDoc(doc(db, 'presentations', id));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreWriteFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -1497,6 +1653,7 @@ export async function savePresentationAnnotationToFirestore(
   slideIndex: number,
   imageData: string
 ): Promise<void> {
+  if (isWriteQuotaPaused()) return;
   const id = sanitizeDocId(presentationId);
   const cleanIdx = Math.max(0, Math.min(250, Math.round(slideIndex)));
   const annKey = `a_${cleanIdx}`;
@@ -1506,24 +1663,19 @@ export async function savePresentationAnnotationToFirestore(
   if (imageData.length > 490000) return;
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists()) {
-        tx.set(ref, {
-          id: annKey,
-          presentationId: id,
-          slideIndex: cleanIdx,
-          imageData,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        tx.update(ref, {
-          imageData,
-          updatedAt: serverTimestamp(),
-        });
-      }
+    await setDoc(ref, {
+      id: annKey,
+      presentationId: id,
+      slideIndex: cleanIdx,
+      imageData,
+      updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markWriteQuotaExceeded(error);
+      return;
+    }
+    if (isOfflineError(error)) return;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -1758,6 +1910,7 @@ async function buildSanitizedGamePayload(
 }
 
 export async function saveClassroomGameToFirestore(game: ClassroomGame): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(game.id);
   const path = `customGames/${id}`;
   const ref = doc(db, 'customGames', id);
@@ -1797,17 +1950,18 @@ export async function saveClassroomGameToFirestore(game: ClassroomGame): Promise
       }
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreWriteFailure(error, OperationType.WRITE, path);
   }
 }
 
 export async function deleteClassroomGameFromFirestore(gameId: string): Promise<void> {
+  if (isWriteQuotaPaused()) throw createWriteQuotaPausedError();
   const id = sanitizeDocId(gameId);
   const path = `customGames/${id}`;
   try {
     await deleteDoc(doc(db, 'customGames', id));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreWriteFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -1876,27 +2030,23 @@ export function subscribeWhiteboardDrawing(
 }
 
 export async function saveWhiteboardDrawingToFirestore(imageData: string | null): Promise<void> {
+  if (isWriteQuotaPaused()) return;
   const path = 'whiteboards/main';
   const ref = doc(db, 'whiteboards', 'main');
   const safeData = imageData ? await compressWhiteboardDataUrl(imageData) : '';
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists()) {
-        tx.set(ref, {
-          id: 'main',
-          imageData: safeData,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        tx.update(ref, {
-          imageData: safeData,
-          updatedAt: serverTimestamp(),
-        });
-      }
+    await setDoc(ref, {
+      id: 'main',
+      imageData: safeData,
+      updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markWriteQuotaExceeded(error);
+      return;
+    }
+    if (isOfflineError(error)) return;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

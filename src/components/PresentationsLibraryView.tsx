@@ -641,6 +641,30 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
     );
   }, []);
 
+  const inkCloudTimerRef = useRef<number | null>(null);
+  const lastCloudInkBySlideRef = useRef<Record<string, string>>({});
+  const pendingCloudInkRef = useRef<{ deckId: string; idx: number; dataUrl: string } | null>(null);
+
+  const flushPendingCloudInk = useCallback(() => {
+    if (inkCloudTimerRef.current !== null) {
+      window.clearTimeout(inkCloudTimerRef.current);
+      inkCloudTimerRef.current = null;
+    }
+    const pending = pendingCloudInkRef.current;
+    if (!pending) return;
+    pendingCloudInkRef.current = null;
+    const key = `${pending.deckId}::${pending.idx}`;
+    if (lastCloudInkBySlideRef.current[key] === pending.dataUrl) return;
+    lastCloudInkBySlideRef.current[key] = pending.dataUrl;
+    savePresentationAnnotationToFirestore(pending.deckId, pending.idx, pending.dataUrl).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      flushPendingCloudInk();
+    };
+  }, [flushPendingCloudInk]);
+
   const persistCurrentSlideInk = useCallback(
     async (deckId: string, idx: number, canvas: HTMLCanvasElement) => {
       let dataUrl = canvas.toDataURL('image/png');
@@ -654,11 +678,28 @@ export const PresentationsLibraryView: React.FC<PresentationsLibraryViewProps> =
           dataUrl = temp.toDataURL('image/png');
         }
       }
+      const key = `${deckId}::${idx}`;
+      if (annotationsMapRef.current[idx] === dataUrl && lastCloudInkBySlideRef.current[key] === dataUrl) {
+        return;
+      }
       annotationsMapRef.current[idx] = dataUrl;
       await saveLocalPresentationAnnotation(deckId, idx, dataUrl);
-      savePresentationAnnotationToFirestore(deckId, idx, dataUrl).catch(() => {});
+
+      if (
+        pendingCloudInkRef.current &&
+        (pendingCloudInkRef.current.deckId !== deckId || pendingCloudInkRef.current.idx !== idx)
+      ) {
+        flushPendingCloudInk();
+      }
+      pendingCloudInkRef.current = { deckId, idx, dataUrl };
+      if (inkCloudTimerRef.current !== null) {
+        window.clearTimeout(inkCloudTimerRef.current);
+      }
+      inkCloudTimerRef.current = window.setTimeout(() => {
+        flushPendingCloudInk();
+      }, 2000);
     },
-    []
+    [flushPendingCloudInk]
   );
 
   const pushSnapshot = useCallback(

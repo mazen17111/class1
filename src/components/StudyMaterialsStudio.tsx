@@ -41,19 +41,18 @@ import {
   deleteLocalAnnotationsForMaterial,
   upsertLocalStudyMaterialMeta,
   removeLocalStudyMaterialMeta,
-  isMaterialChunksMarkedSynced,
 } from '../utils/materialsDb';
 import {
   saveStudyMaterialToFirestore,
   updateStudyMaterialProgressInFirestore,
   uploadStudyMaterialChunksToFirestore,
   fetchStudyMaterialFileFromFirestore,
-  hasStudyMaterialChunksInFirestore,
   deleteStudyMaterialFromFirestore,
   fetchMaterialAnnotationsFromFirestore,
   saveMaterialAnnotationToFirestore,
   isQuotaExceededError,
   isOfflineError,
+  isWriteQuotaPaused,
 } from '../firebase';
 import {
   PdfPageCanvasView,
@@ -61,16 +60,15 @@ import {
   StudioToolSettings,
   PageActionHandles,
 } from './PdfPageCanvasView';
+import {
+  PDFJS_COMMON_OPTIONS,
+  getOrLoadPdfDocument,
+  evictCachedPdfDocument,
+  clearRenderedPagesCacheForMaterial,
+  pdfRenderScheduler,
+} from '../utils/pdfEngine';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-
-const PDFJS_COMMON_OPTIONS = {
-  cMapUrl: '/pdfjs/cmaps/',
-  cMapPacked: true,
-  standardFontDataUrl: '/pdfjs/standard_fonts/',
-  wasmUrl: '/pdfjs/wasm/',
-  useSystemFonts: true,
-};
 
 interface StudyMaterialsStudioProps {
   materials: StudyMaterial[];
@@ -276,6 +274,8 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [loadedPdf, setLoadedPdf] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [defaultPageAspectRatio, setDefaultPageAspectRatio] = useState<number>(1.35);
+  const [priorityTargetPage, setPriorityTargetPage] = useState<number | null>(null);
   const [annotationsByPage, setAnnotationsByPage] = useState<Record<number, string>>({});
   const [isBookFullscreen, setIsBookFullscreen] = useState<boolean>(() =>
     Boolean(activeMaterial && !initialOpenAddModal)
@@ -288,6 +288,9 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pageElementsRef = useRef<Record<number, HTMLDivElement | null>>({});
   const activePageHandlesRef = useRef<PageActionHandles | null>(null);
+  const progressSyncTimerRef = useRef<number | null>(null);
+  const lastSyncedPageByMatRef = useRef<Record<string, number>>({});
+  const priorityClearTimerRef = useRef<number | null>(null);
   const [activePageUndoRedo, setActivePageUndoRedo] = useState({
     canUndo: false,
     canRedo: false,
@@ -415,6 +418,12 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       if (pageJumpDebounceRef.current !== null) {
         window.clearTimeout(pageJumpDebounceRef.current);
       }
+      if (progressSyncTimerRef.current !== null) {
+        window.clearTimeout(progressSyncTimerRef.current);
+      }
+      if (priorityClearTimerRef.current !== null) {
+        window.clearTimeout(priorityClearTimerRef.current);
+      }
     };
   }, [tryExitFullscreen]);
 
@@ -454,17 +463,45 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     []
   );
 
+  const scheduleProgressPersist = useCallback(
+    (pageNum: number) => {
+      const mat = activeMaterialRef.current;
+      if (!mat) return;
+      const updatedMat: StudyMaterial = {
+        ...mat,
+        lastPage: pageNum,
+        updatedAtMs: Date.now(),
+      };
+      upsertLocalStudyMaterialMeta(updatedMat);
+
+      if (progressSyncTimerRef.current !== null) {
+        window.clearTimeout(progressSyncTimerRef.current);
+      }
+      const matId = mat.id;
+      progressSyncTimerRef.current = window.setTimeout(() => {
+        onMaterialsChange((prev) =>
+          prev.map((m) => (m.id === matId ? { ...m, lastPage: pageNum } : m))
+        );
+        if (lastSyncedPageByMatRef.current[matId] === pageNum || isWriteQuotaPaused()) {
+          return;
+        }
+        lastSyncedPageByMatRef.current[matId] = pageNum;
+        updateStudyMaterialProgressInFirestore(matId, {
+          lastPage: pageNum,
+        }).catch(() => {});
+      }, 3500);
+    },
+    [onMaterialsChange]
+  );
+
   const handleVisiblePdfPageChange = useCallback(
     (pageNum: number) => {
       if (programmaticScrollLockRef.current !== null) return;
       setCurrentPage(pageNum);
-      if (activeMaterialRef.current) {
-        updateStudyMaterialProgressInFirestore(activeMaterialRef.current.id, {
-          lastPage: pageNum,
-        }).catch(() => {});
-      }
+      pdfRenderScheduler.setPriorityPage(pageNum);
+      scheduleProgressPersist(pageNum);
     },
-    []
+    [scheduleProgressPersist]
   );
 
   const registerPageElement = useCallback(
@@ -473,6 +510,10 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     },
     []
   );
+
+  const handleCloseColorPicker = useCallback(() => {
+    setColorPickerTool(null);
+  }, []);
 
   const scrollToPdfPage = useCallback(
     (pageNum: number) => {
@@ -483,38 +524,55 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       if (programmaticScrollLockRef.current !== null) {
         window.clearTimeout(programmaticScrollLockRef.current);
       }
+      if (priorityClearTimerRef.current !== null) {
+        window.clearTimeout(priorityClearTimerRef.current);
+      }
 
       const clamped = Math.max(1, Math.min(totalPages, Math.round(pageNum)));
+      const distance = Math.abs(clamped - currentPage);
+      const isLongJump = distance > 2;
+
+      // Immediately prioritize target page in PDF render queue before scrolling
+      pdfRenderScheduler.setPriorityPage(clamped);
+      setPriorityTargetPage(clamped);
+      priorityClearTimerRef.current = window.setTimeout(() => {
+        setPriorityTargetPage((prev) => (prev === clamped ? null : prev));
+      }, 1100);
+
       setCurrentPage(clamped);
       setPageInputStr(String(clamped));
 
-      // Lock observer briefly while smooth scroll glides past intermediate pages
+      // Lock observer briefly while scroll settles (short lock for instant jumps)
       programmaticScrollLockRef.current = window.setTimeout(() => {
         programmaticScrollLockRef.current = null;
-      }, 900);
+      }, isLongJump ? 260 : 520);
 
-      const el = pageElementsRef.current[clamped];
-      const container = scrollContainerRef.current;
-      if (el && container) {
-        const containerRect = container.getBoundingClientRect();
-        const elRect = el.getBoundingClientRect();
-        const topOffset = isBookFullscreen ? 78 : 14;
-        const targetTop = Math.max(
-          0,
-          container.scrollTop + (elRect.top - containerRect.top) - topOffset
-        );
-        container.scrollTo({ top: targetTop, behavior: 'smooth' });
-      } else if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const alignToPage = (behavior: ScrollBehavior) => {
+        const el = pageElementsRef.current[clamped];
+        const container = scrollContainerRef.current;
+        if (el && container) {
+          const containerRect = container.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const topOffset = isBookFullscreen ? 78 : 14;
+          const targetTop = Math.max(
+            0,
+            container.scrollTop + (elRect.top - containerRect.top) - topOffset
+          );
+          container.scrollTo({ top: targetTop, behavior });
+        } else if (el) {
+          el.scrollIntoView({ behavior, block: 'start' });
+        }
+      };
+
+      // Use instant scroll on jumps > 2 pages so browser skips rendering intermediate pages
+      alignToPage(isLongJump ? 'auto' : 'smooth');
+      if (isLongJump) {
+        requestAnimationFrame(() => alignToPage('auto'));
       }
 
-      if (activeMaterialRef.current) {
-        updateStudyMaterialProgressInFirestore(activeMaterialRef.current.id, {
-          lastPage: clamped,
-        }).catch(() => {});
-      }
+      scheduleProgressPersist(clamped);
     },
-    [isBookFullscreen, totalPages]
+    [currentPage, isBookFullscreen, scheduleProgressPersist, totalPages]
   );
 
   const handlePageInputChange = (raw: string) => {
@@ -527,7 +585,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     if (parsed !== null && parsed >= 1 && parsed <= totalPages) {
       pageJumpDebounceRef.current = window.setTimeout(() => {
         scrollToPdfPage(parsed);
-      }, 500);
+      }, 220);
     }
   };
 
@@ -659,10 +717,8 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
         activeLoadingTask.destroy().catch(() => {});
         activeLoadingTask = null;
       }
-      setLoadedPdf((prev) => {
-        if (prev) prev.cleanup().catch(() => {});
-        return null;
-      });
+      // Keep cached PDFDocumentProxy alive in pdfEngine LRU for instant Whiteboard <-> Book switching
+      setLoadedPdf(null);
     };
 
     const loadMaterial = async () => {
@@ -680,48 +736,76 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       setViewerErrorMsg('');
       const initialPage = Math.max(1, activeMaterial.lastPage || 1);
       setCurrentPage(initialPage);
+      setPageInputStr(String(initialPage));
       setTotalPages(Math.max(1, activeMaterial.pageCount || 1));
+      pdfRenderScheduler.setPriorityPage(initialPage);
+      setPriorityTargetPage(initialPage > 1 ? initialPage : null);
 
-      const [localAnns, remoteAnns] = await Promise.all([
-        getLocalAnnotationsForMaterial(activeMaterial.id),
-        fetchMaterialAnnotationsFromFirestore(activeMaterial.id).catch(
-          () => ({} as Record<number, string>)
-        ),
-      ]);
+      // Start local file read + local annotations IMMEDIATELY in parallel (zero network wait)
+      const localFilePromise = getLocalMaterialFile(activeMaterial.id);
+      const localAnnsPromise = getLocalAnnotationsForMaterial(activeMaterial.id);
+
+      // Sync remote annotations non-blockingly in background
+      fetchMaterialAnnotationsFromFirestore(activeMaterial.id)
+        .then((remoteAnns) => {
+          if (cancelled || !remoteAnns) return;
+          const hasKeys = Object.keys(remoteAnns).length > 0;
+          if (!hasKeys) return;
+          const merged = { ...remoteAnns, ...annotationsMapRef.current };
+          annotationsMapRef.current = merged;
+          setAnnotationsByPage(merged);
+        })
+        .catch(() => {});
+
+      const localAnns = await localAnnsPromise;
       if (cancelled) return;
-      const merged = { ...remoteAnns, ...localAnns };
-      annotationsMapRef.current = merged;
-      setAnnotationsByPage(merged);
+      annotationsMapRef.current = localAnns;
+      setAnnotationsByPage(localAnns);
 
       try {
+        const activateLoadedPdf = (
+          pdf: pdfjsLib.PDFDocumentProxy,
+          baseWidth: number,
+          baseHeight: number
+        ) => {
+          const ratio = baseWidth > 0 ? baseHeight / baseWidth : 1.35;
+          setDefaultPageAspectRatio(ratio);
+          setLoadedPdf(pdf);
+          setTotalPages(pdf.numPages);
+          setRenderMode('pdf');
+          if (initialPage > 1 && initialPage <= pdf.numPages) {
+            pdfRenderScheduler.setPriorityPage(initialPage);
+            requestAnimationFrame(() => {
+              if (cancelled) return;
+              const el = pageElementsRef.current[initialPage];
+              const container = scrollContainerRef.current;
+              if (el && container) {
+                const containerRect = container.getBoundingClientRect();
+                const elRect = el.getBoundingClientRect();
+                const topOffset = isBookFullscreen ? 78 : 14;
+                const targetTop = Math.max(
+                  0,
+                  container.scrollTop + (elRect.top - containerRect.top) - topOffset
+                );
+                container.scrollTo({ top: targetTop, behavior: 'auto' });
+              } else {
+                el?.scrollIntoView({ behavior: 'auto', block: 'start' });
+              }
+            });
+          }
+        };
+
         const openBinaryMaterial = async (fileData: { buffer: ArrayBuffer; mimeType: string }) => {
           if (
             fileData.mimeType.includes('pdf') ||
             activeMaterial.sourceType === 'pdf_file'
           ) {
-            const loadingTask = pdfjsLib.getDocument({
-              data: fileData.buffer.slice(0),
-              ...PDFJS_COMMON_OPTIONS,
-            });
-            activeLoadingTask = loadingTask;
-            const pdf = await loadingTask.promise;
-            if (cancelled) {
-              loadingTask.destroy().catch(() => {});
-              return;
-            }
-            setLoadedPdf(pdf);
-            setTotalPages(pdf.numPages);
-            setRenderMode('pdf');
-            if (initialPage > 1 && initialPage <= pdf.numPages) {
-              setTimeout(() => {
-                if (!cancelled) {
-                  pageElementsRef.current[initialPage]?.scrollIntoView({
-                    behavior: 'auto',
-                    block: 'start',
-                  });
-                }
-              }, 150);
-            }
+            const { pdf, baseWidth, baseHeight } = await getOrLoadPdfDocument(
+              activeMaterial.id,
+              { buffer: fileData.buffer }
+            );
+            if (cancelled) return;
+            activateLoadedPdf(pdf, baseWidth, baseHeight);
             return;
           }
 
@@ -736,27 +820,10 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
           setRenderMode('image');
         };
 
-        const localFile = await getLocalMaterialFile(activeMaterial.id);
+        const localFile = await localFilePromise;
         if (cancelled) return;
 
         if (localFile) {
-          // Silently verify this local file is also backed up into Firestore chunks (only if not yet marked synced)
-          if (
-            activeMaterial.sourceType !== 'url' &&
-            !isMaterialChunksMarkedSynced(activeMaterial.id)
-          ) {
-            hasStudyMaterialChunksInFirestore(activeMaterial.id)
-              .then((exists) => {
-                if (!exists && !cancelled && localFile.buffer.byteLength > 0) {
-                  uploadStudyMaterialChunksToFirestore(
-                    activeMaterial.id,
-                    localFile.buffer,
-                    localFile.mimeType || 'application/pdf'
-                  ).catch(() => {});
-                }
-              })
-              .catch(() => {});
-          }
           await openBinaryMaterial(localFile);
           return;
         }
@@ -798,19 +865,12 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
 
           if (likelyKind === 'pdf') {
             try {
-              const loadingTask = pdfjsLib.getDocument({
-                url: resolvedUrl,
-                ...PDFJS_COMMON_OPTIONS,
-              });
-              activeLoadingTask = loadingTask;
-              const pdf = await loadingTask.promise;
-              if (cancelled) {
-                loadingTask.destroy().catch(() => {});
-                return;
-              }
-              setLoadedPdf(pdf);
-              setTotalPages(pdf.numPages);
-              setRenderMode('pdf');
+              const { pdf, baseWidth, baseHeight } = await getOrLoadPdfDocument(
+                activeMaterial.id,
+                { url: resolvedUrl }
+              );
+              if (cancelled) return;
+              activateLoadedPdf(pdf, baseWidth, baseHeight);
               return;
             } catch {
               // CORS blocked direct PDF bytes fetch — fallback to embedded iframe + annotation overlay
@@ -1293,31 +1353,35 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       let syncedToCloud = false;
       let deferredReason = '';
 
-      try {
-        // Save parent metadata doc first, then permanently persist full binary chunks in Firestore
-        await saveStudyMaterialToFirestore(newMat);
-        createdRemoteId = id;
+      if (isWriteQuotaPaused()) {
+        deferredReason =
+          'تم حفظ الملف وفتحه على هذا الجهاز الآن. تم بلوغ الحد اليومي المجاني لقاعدة Firebase؛ سيتم الحفظ السحابي فور تجدد الحصة.';
+      } else {
+        try {
+          // Save parent metadata doc first, then permanently persist full binary chunks in Firestore
+          await saveStudyMaterialToFirestore(newMat);
+          createdRemoteId = id;
 
-        await uploadStudyMaterialChunksToFirestore(id, buffer, mimeType, (cur, tot) =>
-          setUploadProgress({ current: cur, total: tot })
-        );
-        syncedToCloud = true;
-      } catch (cloudErr) {
-        const isQuota = isQuotaExceededError(cloudErr);
-        const isOffline = isOfflineError(cloudErr);
+          await uploadStudyMaterialChunksToFirestore(id, buffer, mimeType, (cur, tot) =>
+            setUploadProgress({ current: cur, total: tot })
+          );
+          syncedToCloud = true;
+        } catch (cloudErr) {
+          const isQuota = isQuotaExceededError(cloudErr);
+          const isOffline = isOfflineError(cloudErr);
 
-        if (!isQuota && !isOffline) {
-          throw cloudErr;
+          if (!isQuota && !isOffline) {
+            throw cloudErr;
+          }
+
+          deferredReason = isQuota
+            ? 'تم حفظ الملف وفتحه على هذا الجهاز الآن. تم بلوغ الحد اليومي المجاني لقاعدة Firebase؛ ستتم المزامنة السحابية تلقائياً فور تجدد الحصة.'
+            : 'تم حفظ الملف وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase تلقائياً عند توفر الاتصال.';
         }
 
-        deferredReason = isQuota
-          ? 'تم حفظ الملف وفتحه على هذا الجهاز الآن. تم بلوغ الحد اليومي المجاني لقاعدة Firebase؛ ستتم المزامنة السحابية تلقائياً فور تجدد الحصة.'
-          : 'تم حفظ الملف وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase تلقائياً عند توفر الاتصال.';
-      }
-
-      if (!syncedToCloud && createdRemoteId) {
-        // Leave parent metadata or let syncLocalDataToFirestore backfill chunks cleanly later
-        console.warn('Study material saved locally and queued for Firebase sync:', deferredReason);
+        if (!syncedToCloud && createdRemoteId) {
+          console.warn('Study material saved locally; cloud chunk sync deferred:', deferredReason);
+        }
       }
 
       setCloudNotice(syncedToCloud ? '' : deferredReason);
@@ -1388,16 +1452,22 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
       upsertLocalStudyMaterialMeta(newMat);
       onMaterialsChange((prev) => [newMat, ...prev.filter((m) => m.id !== id)]);
       onSelectMaterial(id);
-      try {
-        await saveStudyMaterialToFirestore(newMat);
-        setCloudNotice('');
-      } catch (cloudErr) {
-        if (isQuotaExceededError(cloudErr) || isOfflineError(cloudErr)) {
-          setCloudNotice(
-            'تم حفظ الرابط وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase تلقائياً عند توفر الحصة.'
-          );
-        } else {
-          throw cloudErr;
+      if (isWriteQuotaPaused()) {
+        setCloudNotice(
+          'تم حفظ الرابط وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase فور تجدد الحصة.'
+        );
+      } else {
+        try {
+          await saveStudyMaterialToFirestore(newMat);
+          setCloudNotice('');
+        } catch (cloudErr) {
+          if (isQuotaExceededError(cloudErr) || isOfflineError(cloudErr)) {
+            setCloudNotice(
+              'تم حفظ الرابط وفتحه على هذا الجهاز الآن؛ ستتم المزامنة السحابية مع Firebase تلقائياً عند توفر الحصة.'
+            );
+          } else {
+            throw cloudErr;
+          }
         }
       }
 
@@ -1421,6 +1491,8 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
     setConfirmDeleteId(null);
     const deleted = await onDeleteMaterial(id);
     if (!deleted) return;
+    evictCachedPdfDocument(id);
+    clearRenderedPagesCacheForMaterial(id);
     if (activeMaterial?.id === id) {
       const nextMat = materials.find((m) => m.id !== id) || null;
       onSelectMaterial(nextMat ? nextMat.id : null);
@@ -2544,10 +2616,16 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
                 {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((pageNum) => (
                   <PdfPageCanvasView
                     key={`${activeMaterial.id}-p-${pageNum}`}
+                    materialId={activeMaterial.id}
                     pdf={loadedPdf}
                     pageNumber={pageNum}
                     bookTitle={activeMaterial.title}
                     zoom={zoom}
+                    defaultAspectRatio={defaultPageAspectRatio}
+                    isPriorityPage={
+                      priorityTargetPage !== null &&
+                      Math.abs(pageNum - priorityTargetPage) <= 1
+                    }
                     scrollRootRef={scrollContainerRef}
                     activeTool={activeTool}
                     toolSettings={toolSettings}
@@ -2556,7 +2634,7 @@ export const StudyMaterialsStudio: React.FC<StudyMaterialsStudioProps> = ({
                     onActivatePage={handleActivatePdfPage}
                     onVisiblePageChange={handleVisiblePdfPageChange}
                     registerPageElement={registerPageElement}
-                    onCloseColorPicker={() => setColorPickerTool(null)}
+                    onCloseColorPicker={handleCloseColorPicker}
                   />
                 ))}
               </div>

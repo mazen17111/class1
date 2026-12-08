@@ -14,9 +14,13 @@ interface StoredAnnotationRecord {
   updatedAtMs: number;
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      dbPromise = null;
       reject(new Error('IndexedDB unavailable'));
       return;
     }
@@ -31,9 +35,23 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex('by_presentation', 'presentationId', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open Presentations IndexedDB'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Failed to open Presentations IndexedDB'));
+    };
   });
+  return dbPromise;
 }
 
 export async function saveLocalPresentation(deck: SavedPresentation): Promise<void> {
@@ -45,7 +63,6 @@ export async function saveLocalPresentation(deck: SavedPresentation): Promise<vo
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (e) {
     console.warn('Could not save presentation locally in IndexedDB:', e);
   }
@@ -60,7 +77,6 @@ export async function getAllLocalPresentations(): Promise<SavedPresentation[]> {
       req.onsuccess = () => resolve((req.result as SavedPresentation[]) || []);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     return list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   } catch {
     return [];
@@ -76,7 +92,6 @@ export async function getLocalPresentationById(id: string): Promise<SavedPresent
       req.onsuccess = () => resolve(req.result as SavedPresentation | undefined);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     return res || null;
   } catch {
     return null;
@@ -107,7 +122,6 @@ export async function deleteLocalPresentation(id: string): Promise<void> {
         tx.onerror = () => reject(tx.error);
       });
     }
-    db.close();
   } catch {
     // ignore
   }
@@ -133,7 +147,6 @@ export async function saveLocalPresentationAnnotation(
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (e) {
     console.warn('Could not save presentation slide annotation locally:', e);
   }
@@ -150,7 +163,6 @@ export async function getLocalPresentationAnnotations(
       req.onsuccess = () => resolve((req.result as StoredAnnotationRecord[]) || []);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     const map: Record<number, string> = {};
     for (const r of records) {
       if (r.imageData) {
